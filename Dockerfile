@@ -1,4 +1,4 @@
-FROM docker.io/library/rust:1.93-bookworm AS build
+FROM docker.io/library/rust:1.93-bookworm@sha256:1d33950f982ca6411f5e0ee4850be46e03f066f1a9efaeb41922a0e59497c9c2 AS build
 RUN apt-get update && apt-get install -y --no-install-recommends \
         cmake libclang-dev libavcodec-dev libavformat-dev libavutil-dev libswresample-dev \
     && rm -rf /var/lib/apt/lists/*
@@ -11,7 +11,7 @@ COPY decoder ./decoder
 RUN TRANSCRIBE_CMAKE_ARGS="-DTRANSCRIBE_X86_CONSERVATIVE=ON -DGGML_NATIVE=OFF" \
     cargo build --release --locked --features engine-transcribe --bin transcribe-server
 
-FROM docker.io/library/debian:bookworm-slim
+FROM docker.io/library/debian:bookworm-slim@sha256:311f7a192fd9a92b165a86b32fa3aae9005b11849bfb1db2d4fd784559ee464f
 RUN apt-get update && apt-get install -y --no-install-recommends \
         libavcodec59 libavformat59 libavutil57 libswresample4 libstdc++6 curl \
     && rm -rf /var/lib/apt/lists/*

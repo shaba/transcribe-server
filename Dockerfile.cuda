@@ -1,13 +1,22 @@
 ARG CUDA_VERSION=13.3.1
-FROM docker.io/nvidia/cuda:${CUDA_VERSION}-devel-ubuntu24.04 AS build
+ARG CUDA_DEVEL_DIGEST=sha256:03c372fd9c65fe7739279f8c65473b315dc61efaaffab03e1e65bc7be7aee61e
+ARG CUDA_RUNTIME_DIGEST=sha256:6155abf10c038d0daf166932f2b83865341ee1e9c92b452a6fae01c6ce31a5ac
+FROM docker.io/nvidia/cuda:${CUDA_VERSION}-devel-ubuntu24.04@${CUDA_DEVEL_DIGEST} AS build
 ARG RUST_VERSION=1.93.1
+ARG RUSTUP_VERSION=1.29.3
+# x86_64 rustup-init; override both values for an arm64 build.
+ARG RUSTUP_SHA256=b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55
 RUN apt-get update && apt-get install -y --no-install-recommends \
         build-essential ca-certificates cmake curl libclang-dev pkg-config \
         libavcodec-dev libavformat-dev libavutil-dev libswresample-dev \
     && rm -rf /var/lib/apt/lists/*
-RUN curl --fail --silent --show-error --location https://sh.rustup.rs -o /tmp/rustup.sh \
-    && sh /tmp/rustup.sh -y --profile minimal --default-toolchain "$RUST_VERSION" \
-    && rm /tmp/rustup.sh
+RUN curl --fail --silent --show-error --location \
+        "https://static.rust-lang.org/rustup/archive/${RUSTUP_VERSION}/x86_64-unknown-linux-gnu/rustup-init" \
+        -o /tmp/rustup-init \
+    && echo "${RUSTUP_SHA256}  /tmp/rustup-init" | sha256sum -c - \
+    && chmod +x /tmp/rustup-init \
+    && /tmp/rustup-init -y --profile minimal --default-toolchain "$RUST_VERSION" \
+    && rm /tmp/rustup-init
 ENV PATH=/root/.cargo/bin:$PATH
 
 WORKDIR /src
@@ -22,7 +31,7 @@ RUN TRANSCRIBE_CMAKE_ARGS="-DTRANSCRIBE_X86_CONSERVATIVE=ON -DGGML_NATIVE=OFF -D
     && mkdir /opt/transcribe-lib \
     && cp -a target/release/build/transcribe-cpp-sys-*/out/lib/*.so* /opt/transcribe-lib/
 
-FROM docker.io/nvidia/cuda:${CUDA_VERSION}-runtime-ubuntu24.04
+FROM docker.io/nvidia/cuda:${CUDA_VERSION}-runtime-ubuntu24.04@${CUDA_RUNTIME_DIGEST}
 RUN apt-get update && apt-get install -y --no-install-recommends \
         libavcodec60 libavformat60 libavutil58 libswresample4 libstdc++6 curl \
     && rm -rf /var/lib/apt/lists/*
