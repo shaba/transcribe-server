@@ -100,6 +100,10 @@ pub struct Config {
     #[arg(long, env = "TRANSCRIBE_NO_GPU")]
     pub no_gpu: bool,
 
+    /// Copy model weights into memory instead of memory-mapping the file
+    #[arg(long)]
+    pub no_mmap: bool,
+
     /// Select an exact compute device by registry index (see --list-devices).
     // Indices come from transcribe-cpp's process-local device registry, which
     // is only populated after backend registration; unset keeps today's
@@ -264,6 +268,7 @@ mod tests {
         assert!(cfg.api_key_file.is_none());
         assert!(cfg.language.is_none());
         assert!(!cfg.no_gpu);
+        assert!(!cfg.no_mmap);
         assert!(!cfg.verbose);
         assert!(cfg.pnc.is_none());
         assert!(cfg.itn.is_none());

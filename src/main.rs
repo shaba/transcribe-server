@@ -142,6 +142,7 @@ fn build_engine(cfg: &Config) -> Result<Arc<dyn SttEngine>, String> {
                     cfg.no_gpu,
                     cfg.threads,
                     cfg.device,
+                    cfg.no_mmap,
                 )
                 .map_err(|e| e.to_string())?;
                 Ok(Arc::new(engine))

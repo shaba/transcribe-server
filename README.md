@@ -155,8 +155,8 @@ Notes:
   for this crate.
 - Model weights are memory-mapped by default. Replace a model file by writing
   a new file and renaming it over the old one: rewriting or truncating a file
-  that a running server has mapped is undefined. `TRANSCRIBE_NO_MMAP=1` forces
-  a copy instead.
+  that a running server has mapped is undefined. `--no-mmap` (or
+  `TRANSCRIBE_NO_MMAP=1`) forces a copy instead.
 
 ## Docker (Linux)
 
@@ -228,6 +228,7 @@ Every flag can also be set through its environment variable (flag wins).
 | `--pnc` | `TRANSCRIBE_PNC` | model default | Punctuation and capitalization: `on` or `off` |
 | `--itn` | `TRANSCRIBE_ITN` | model default | Inverse text normalization ("twenty five" -> "25"): `on` or `off` |
 | `--no-gpu` | `TRANSCRIBE_NO_GPU` | off | Disable GPU inference |
+| `--no-mmap` | none | off | Copy model weights instead of memory-mapping them; `TRANSCRIBE_NO_MMAP=1` also works |
 | `--device` | (none) | (none) | Load models on this exact compute device index (see `--list-devices`). Flag only, no environment variable: indices are process-local (see "Linking modes") and must not outlive the process in a config file |
 | `--list-devices` | (none) | off | Print the enumerated compute devices and exit, without loading a model |
 | `--engine` | `TRANSCRIBE_ENGINE` | `transcribe` | Inference engine (`transcribe`, or `fake` for testing) |
