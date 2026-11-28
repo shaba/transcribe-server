@@ -349,7 +349,7 @@ async fn serve(cfg: Config, aliases: Vec<String>, listener: TcpListener) -> io::
     // Keys are read here, after fork, so a supervised parent never holds them
     // beyond what Config already carries from the command line.
     let keys = super::auth_keys(&cfg).map_err(io::Error::other)?;
-    if keys.0.is_empty() {
+    if keys.is_empty() {
         tracing::warn!("no API keys configured, authentication is disabled");
     }
     let listener = tokio::net::TcpListener::from_std(listener)?;

@@ -12,7 +12,7 @@ use transcribe_server::server::{AppState, build_router};
 
 /// Build AuthKeys from a list of accepted keys (empty = auth disabled).
 pub fn auth_keys(keys: &[&str]) -> AuthKeys {
-    AuthKeys(Arc::new(keys.iter().map(|k| k.to_string()).collect()))
+    AuthKeys::new(keys.iter().map(|k| k.to_string()))
 }
 
 /// Spawn the app on an ephemeral port; returns the base URL.

@@ -84,13 +84,13 @@ fn auth_keys(cfg: &Config) -> Result<AuthKeys, String> {
         .map_err(|e| format!("reading API keys: {e}"))?
         .into_iter()
         .collect();
-    Ok(AuthKeys(Arc::new(keys)))
+    Ok(AuthKeys::new(keys))
 }
 
 #[tokio::main]
 async fn run(cfg: Config) -> Result<(), String> {
     let keys = auth_keys(&cfg)?;
-    if keys.0.is_empty() {
+    if keys.is_empty() {
         tracing::warn!("no API keys configured, authentication is disabled");
     }
     #[cfg(not(unix))]

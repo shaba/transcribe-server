@@ -36,6 +36,7 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter", "tracing-lo
 transcribe-cpp = { version = "0.5.1", optional = true }
 tower-http = { version = "0.7.1", features = ["timeout"] }
 tower = { version = "0.5.3", features = ["limit"] }
+sha2 = "0.11.2"
 
 [dev-dependencies]
 futures-util = "0.3.34"
