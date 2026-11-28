@@ -7,6 +7,28 @@ Written by hand: what matters in a release is usually the sentence a commit
 list cannot produce -- which library version this one now requires, which
 default changed under you. Commits carry the detail, this carries the point.
 
+## 0.0.6
+
+Patch release on top of 0.0.5.
+
+### Changed
+
+- Dependencies refreshed: tokio 1.54.1, clap 4.6.10, serde_json 1.0.154,
+  thiserror 2.0.21, ffmpeg-next 9.1.0, libc 0.2.191, reqwest 0.13.5 and the
+  rest of the lockfile.
+- `--no-mmap` copies model weights into memory instead of memory-mapping them.
+  `TRANSCRIBE_NO_MMAP=1` still works.
+- `cargo check --no-default-features` no longer builds the decoder workspace
+  member, so it really is an FFmpeg-free build. The decoder keeps its own
+  clippy/test gates in CI.
+
+### Security
+
+- API keys are stored and compared as SHA-256 digests rather than plaintext.
+- Container base images are pinned by digest; the CUDA build downloads a
+  pinned `rustup-init` and verifies its SHA-256 instead of piping
+  `sh.rustup.rs` into a root shell.
+
 ## 0.0.5
 
 Built on transcribe.cpp 0.5.1. This jumps from 0.2: the Rust bindings split
