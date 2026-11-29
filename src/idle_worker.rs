@@ -6,7 +6,7 @@ use std::os::fd::AsRawFd;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use axum::extract::{DefaultBodyLimit, Request, State, WebSocketUpgrade};
+use axum::extract::{Request, State, WebSocketUpgrade};
 use axum::handler::Handler;
 use axum::http::{HeaderValue, Method, Uri, header};
 use axum::response::{IntoResponse, Response};
@@ -23,7 +23,7 @@ use transcribe_server::api::{
 use transcribe_server::auth::require_api_key;
 use transcribe_server::config::{Config, WorkerMode};
 use transcribe_server::engine::{SttEngine, fake::FakeEngine};
-use transcribe_server::server::{AppState, UPLOAD_BODY_TIMEOUT, request_concurrency};
+use transcribe_server::server::{AppState, common_layers};
 
 fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex
@@ -356,8 +356,7 @@ async fn serve(cfg: Config, aliases: Vec<String>, listener: TcpListener) -> io::
         tracing::warn!("no API keys configured, authentication is disabled");
     }
     let listener = tokio::net::TcpListener::from_std(listener)?;
-    let limit = DefaultBodyLimit::max(cfg.max_upload_mb * 1024 * 1024);
-    let request_limit = request_concurrency(&cfg);
+
     let worker = Arc::new(Worker {
         cfg: Arc::new(cfg),
         aliases,
@@ -376,15 +375,11 @@ async fn serve(cfg: Config, aliases: Vec<String>, listener: TcpListener) -> io::
         .route("/v1/audio/translations", post(infer_translate))
         .route("/v1/audio/stream", get(stream))
         .layer(middleware::from_fn_with_state(keys, require_api_key));
-    let router = Router::new()
-        .route("/health", get(health))
-        .merge(v1)
-        .layer(limit)
-        .layer(tower_http::timeout::RequestBodyDeadlineLayer::new(
-            UPLOAD_BODY_TIMEOUT,
-        ))
-        .layer(tower::limit::ConcurrencyLimitLayer::new(request_limit))
-        .with_state(worker.clone());
+    let router = common_layers(
+        Router::new().route("/health", get(health)).merge(v1),
+        &worker.cfg,
+    )
+    .with_state(worker.clone());
     tracing::info!(pid = std::process::id(), "HTTP worker ready");
 
     // Graceful shutdown waits for every connection, and a stalled client can

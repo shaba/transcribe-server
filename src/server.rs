@@ -28,6 +28,20 @@ pub fn request_concurrency(cfg: &Config) -> usize {
     cfg.parallel.max(2)
 }
 
+/// The body limit, upload deadline and request concurrency shared by the
+/// eager and on-demand routers, so their limits cannot drift apart.
+pub fn common_layers<S>(router: Router<S>, cfg: &Config) -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    router
+        .layer(DefaultBodyLimit::max(cfg.max_upload_mb * 1024 * 1024))
+        .layer(RequestBodyDeadlineLayer::new(UPLOAD_BODY_TIMEOUT))
+        .layer(tower::limit::ConcurrencyLimitLayer::new(
+            request_concurrency(cfg),
+        ))
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub engine: Arc<dyn SttEngine>,
@@ -110,15 +124,13 @@ pub fn build_router(state: AppState, keys: AuthKeys) -> Router {
         .route("/v1/audio/translations", post(transcriptions::translate))
         .route("/v1/audio/stream", get(stream::stream))
         .layer(middleware::from_fn_with_state(keys, require_api_key));
-    Router::new()
-        .route("/health", get(health::health))
-        .merge(v1)
-        .layer(DefaultBodyLimit::max(state.cfg.max_upload_mb * 1024 * 1024))
-        .layer(RequestBodyDeadlineLayer::new(UPLOAD_BODY_TIMEOUT))
-        .layer(tower::limit::ConcurrencyLimitLayer::new(
-            request_concurrency(&state.cfg),
-        ))
-        .with_state(state)
+    common_layers(
+        Router::new()
+            .route("/health", get(health::health))
+            .merge(v1),
+        &state.cfg,
+    )
+    .with_state(state)
 }
 
 #[cfg(test)]
