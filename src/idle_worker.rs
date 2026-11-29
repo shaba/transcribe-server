@@ -1,14 +1,15 @@
 //! The supervisor only owns the listener and reaps children. All HTTP, async
 //! runtime and native library initialization happens after fork, in the child.
+use std::collections::HashMap;
 use std::io::{self, Read};
 use std::net::TcpListener;
 use std::os::fd::AsRawFd;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use axum::extract::{Request, State, WebSocketUpgrade};
+use axum::extract::{Query, Request, State, WebSocketUpgrade};
 use axum::handler::Handler;
-use axum::http::{HeaderValue, Method, Uri, header};
+use axum::http::{HeaderValue, Method, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router, middleware};
@@ -220,6 +221,31 @@ fn parent(cfg: Config, aliases: Vec<String>, listener: TcpListener) -> io::Resul
 
 type LoadAttempt = watch::Receiver<Option<Result<AppState, String>>>;
 
+enum SlotState {
+    Usable,
+    RetryNow,
+    RetryLater,
+}
+
+/// Decide what the cached load attempt means without holding any lock beyond
+/// the caller's `ready` guard; the `failed_at` read is the only nested one.
+fn slot_state(slot: Option<&LoadAttempt>, failed_at: &Mutex<Option<Instant>>) -> SlotState {
+    let Some(rx) = slot else {
+        return SlotState::Usable;
+    };
+    match &*rx.borrow() {
+        Some(Err(_)) => {
+            if lock_unpoisoned(failed_at).is_some_and(|at| at.elapsed() < LOAD_RETRY_DELAY) {
+                SlotState::RetryLater
+            } else {
+                SlotState::RetryNow
+            }
+        }
+        None if rx.has_changed().is_err() => SlotState::RetryNow,
+        _ => SlotState::Usable,
+    }
+}
+
 /// How long a failed model load is cached before the next request retries it.
 const LOAD_RETRY_DELAY: Duration = Duration::from_secs(5);
 
@@ -263,23 +289,12 @@ impl Worker {
             let mut slot = lock_unpoisoned(&self.ready);
             // A failed load is retried, but not on every request: a persistent
             // misconfiguration would otherwise run a full native load per call.
-            let stale = match slot.as_ref() {
-                Some(rx) => match &*rx.borrow() {
-                    Some(Err(_)) => {
-                        let recent = lock_unpoisoned(&self.failed_at)
-                            .is_some_and(|at| at.elapsed() < LOAD_RETRY_DELAY);
-                        if recent {
-                            return Err(ApiError::unavailable("model load failed; retry shortly"));
-                        }
-                        true
-                    }
-                    None => rx.has_changed().is_err(),
-                    Some(Ok(_)) => false,
-                },
-                None => false,
-            };
-            if stale {
-                *slot = None;
+            match slot_state(slot.as_ref(), &self.failed_at) {
+                SlotState::RetryLater => {
+                    return Err(ApiError::unavailable("model load failed; retry shortly"));
+                }
+                SlotState::RetryNow => *slot = None,
+                SlotState::Usable => {}
             }
             slot.get_or_insert_with(|| {
                 let (tx, rx) = watch::channel(None);
@@ -418,13 +433,12 @@ async fn serve(cfg: Config, aliases: Vec<String>, listener: TcpListener) -> io::
 async fn health(State(w): State<Arc<Worker>>) -> Json<Value> {
     Json(json!({"status":"ok","backend":"on-demand","models":w.aliases}))
 }
-async fn models(State(w): State<Arc<Worker>>, method: Method, uri: Uri) -> Response {
-    if method == Method::GET
-        && uri.query().is_some_and(|q| {
-            q.split('&')
-                .any(|pair| pair.split('=').next() == Some("wakeup"))
-        })
-    {
+async fn models(
+    State(w): State<Arc<Worker>>,
+    method: Method,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    if method == Method::GET && query.contains_key("wakeup") {
         let mut res = match w.acquire().await {
             Ok((s, _lease)) => list_models(State(s)).await.into_response(),
             Err(e) => e.into_response(),
