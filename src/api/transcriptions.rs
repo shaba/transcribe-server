@@ -51,24 +51,81 @@ pub async fn translate(
     handle(state, multipart, Task::Translate).await
 }
 
-async fn handle(
-    state: AppState,
-    mut multipart: Multipart,
-    task: Task,
-) -> Result<Response, ApiError> {
-    let limit_mb = state.cfg.max_upload_mb;
-    // The upload is buffered whole (both here and, for anything but the WAV
-    // fast path, again as a tempfile in the decoder), so --max-upload-mb
-    // doubles as the memory guard. Bytes rather than Vec<u8> so the buffer
-    // axum already assembled is moved on, not copied a second time.
-    let mut file: Option<axum::body::Bytes> = None;
-    let mut model: Option<String> = None;
-    let mut language: Option<String> = None;
-    let mut response_format: Option<String> = None;
-    let mut pnc: Option<String> = None;
-    let mut itn: Option<String> = None;
-    let mut target_language: Option<String> = None;
+/// Raw multipart fields, before any validation or decoding.
+struct RawParams {
+    file: Option<axum::body::Bytes>,
+    model: Option<String>,
+    language: Option<String>,
+    response_format: Option<String>,
+    pnc: Option<String>,
+    itn: Option<String>,
+    target_language: Option<String>,
+}
 
+/// Validated request, with the resolved model and output format.
+struct Params {
+    file: axum::body::Bytes,
+    model: Option<String>,
+    language: Option<String>,
+    format: ResponseFormat,
+    pnc: Option<bool>,
+    itn: Option<bool>,
+    target_language: Option<String>,
+    model_info: Option<ModelInfo>,
+}
+
+async fn handle(state: AppState, multipart: Multipart, task: Task) -> Result<Response, ApiError> {
+    let raw = collect_params(multipart, state.cfg.max_upload_mb).await?;
+    let params = validate_params(raw, task, &state)?;
+    let pcm = decode_upload(&state, params.file).await?;
+    let language = params
+        .language
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
+        .or_else(|| state.cfg.language.clone());
+    // Request wins over the server-wide default; neither set leaves the model
+    // family's own behavior untouched.
+    let options = Arc::new(TranscribeOptions {
+        model: params.model.clone(),
+        task,
+        language: language.clone(),
+        target_language: params.target_language.clone(),
+        pnc: params.pnc.or(state.cfg.pnc),
+        itn: params.itn.or(state.cfg.itn),
+    });
+    let chunks = transcribe_chunks(
+        &state,
+        &pcm,
+        Arc::clone(&options),
+        params.model_info.as_ref(),
+    )
+    .await?;
+    Ok(render(
+        &chunks,
+        task,
+        params.format,
+        language,
+        options.target_language.clone(),
+        params.model_info.as_ref(),
+        samples_to_sec(pcm.len()),
+    ))
+}
+
+/// Drain every multipart field before validating anything. Returning early
+/// from inside the loop drops the Multipart while the client is still
+/// streaming the file, and the peer sees a reset connection instead of the
+/// error JSON -- and field order is the client's choice, so a bad toggle can
+/// arrive before a 256 MB upload.
+async fn collect_params(mut multipart: Multipart, limit_mb: usize) -> Result<RawParams, ApiError> {
+    let mut raw = RawParams {
+        file: None,
+        model: None,
+        language: None,
+        response_format: None,
+        pnc: None,
+        itn: None,
+        target_language: None,
+    };
     while let Some(field) = multipart
         .next_field()
         .await
@@ -76,31 +133,29 @@ async fn handle(
     {
         match field.name().unwrap_or("") {
             "file" => {
-                file = Some(
+                raw.file = Some(
                     field
                         .bytes()
                         .await
                         .map_err(|e| multipart_error(e, limit_mb))?,
                 );
             }
-            "model" => model = Some(text_field(field, limit_mb).await?),
-            "language" => language = Some(text_field(field, limit_mb).await?),
-            "response_format" => response_format = Some(text_field(field, limit_mb).await?),
-            "target_language" => target_language = Some(text_field(field, limit_mb).await?),
-            "pnc" => pnc = Some(text_field(field, limit_mb).await?),
-            "itn" => itn = Some(text_field(field, limit_mb).await?),
+            "model" => raw.model = Some(text_field(field, limit_mb).await?),
+            "language" => raw.language = Some(text_field(field, limit_mb).await?),
+            "response_format" => raw.response_format = Some(text_field(field, limit_mb).await?),
+            "target_language" => raw.target_language = Some(text_field(field, limit_mb).await?),
+            "pnc" => raw.pnc = Some(text_field(field, limit_mb).await?),
+            "itn" => raw.itn = Some(text_field(field, limit_mb).await?),
             _ => {} // ignore unknown fields (temperature, prompt, ...)
         }
     }
+    Ok(raw)
+}
 
-    // Every field is validated only after the loop has drained the body.
-    // Returning early from inside it drops the Multipart while the client is
-    // still streaming the file, and the peer sees a reset connection instead
-    // of the error JSON -- and field order is the client's choice, so a bad
-    // toggle can arrive before a 256 MB upload.
-    let pnc = parse_toggle_field("pnc", pnc)?;
-    let itn = parse_toggle_field("itn", itn)?;
-    let format = match response_format.as_deref() {
+fn validate_params(raw: RawParams, task: Task, state: &AppState) -> Result<Params, ApiError> {
+    let pnc = parse_toggle_field("pnc", raw.pnc)?;
+    let itn = parse_toggle_field("itn", raw.itn)?;
+    let format = match raw.response_format.as_deref() {
         None | Some("json") => ResponseFormat::Json,
         Some("verbose_json") => ResponseFormat::VerboseJson,
         Some("text") => ResponseFormat::Text,
@@ -110,35 +165,56 @@ async fn handle(
             )));
         }
     };
-    let file = file.ok_or_else(|| ApiError::bad_request("missing required field: file"))?;
+    let file = raw
+        .file
+        .ok_or_else(|| ApiError::bad_request("missing required field: file"))?;
     // The model this request will run on, resolved once: it answers whether a
     // translation is possible at all and what language the answer will be in.
-    let model_info = state.engine.resolve_model(model.as_deref());
-    // Checked here rather than left to the engine, which would only see it
-    // after libav decoded the whole upload and the request waited its turn for
-    // an engine slot -- a long way to go for an answer known from the alias.
-    // The engine keeps its own check: it is the authority, this is the shortcut.
-    let target_language = match task {
-        Task::Transcribe => None,
+    let model_info = state.engine.resolve_model(raw.model.as_deref());
+    let target_language = resolve_target_language(
+        task,
+        raw.model.as_deref(),
+        model_info.as_ref(),
+        raw.target_language,
+    )?;
+    Ok(Params {
+        file,
+        model: raw.model,
+        language: raw.language,
+        format,
+        pnc,
+        itn,
+        target_language,
+        model_info,
+    })
+}
+
+fn resolve_target_language(
+    task: Task,
+    requested_model: Option<&str>,
+    model_info: Option<&ModelInfo>,
+    target_language: Option<String>,
+) -> Result<Option<String>, ApiError> {
+    match task {
+        Task::Transcribe => Ok(None),
         Task::Translate => {
-            reject_impossible_translation(
-                model.as_deref(),
-                model_info.as_ref(),
-                target_language.as_deref(),
-            )?;
+            reject_impossible_translation(requested_model, model_info, target_language.as_deref())?;
             // Normalized once, here: the check above accepts " EN " for a
             // model listing "en", and everything downstream -- the engine's
             // own check, the library, the language the response reports --
             // has to see the same spelling that was accepted.
-            target_language.map(|target| match &model_info {
+            Ok(target_language.map(|target| match model_info {
                 Some(info) => info.canonical_translate_target(&target).to_string(),
                 None => target.trim().to_string(),
-            })
+            }))
         }
-    };
-    // Decoding (tempfile + libav) is CPU/IO-bound: keep it off the async
-    // runtime threads. The permit bounds concurrent tempfiles and buffered
-    // decoded audio; the engine permit is taken only after this.
+    }
+}
+
+/// Decoding (tempfile + libav) is CPU/IO-bound: keep it off the async runtime
+/// threads. The permit bounds concurrent tempfiles and buffered decoded audio;
+/// the engine permit is taken only after this.
+async fn decode_upload(state: &AppState, file: axum::body::Bytes) -> Result<Vec<f32>, ApiError> {
     let decode_permit = tokio::time::timeout(
         DECODE_QUEUE_TIMEOUT,
         state.decode_sem.clone().acquire_owned(),
@@ -146,7 +222,7 @@ async fn handle(
     .await
     .map_err(|_| ApiError::busy())?
     .map_err(|_| ApiError::internal("decode queue closed"))?;
-    let pcm = tokio::task::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || {
         let _permit = decode_permit;
         decode_to_pcm_16k(&file)
     })
@@ -159,56 +235,56 @@ async fn handle(
             tracing::debug!(%detail, "audio decode failed");
             ApiError::bad_request("unsupported or corrupt audio")
         }
-    })?;
-    let language = language
-        .map(|l| l.trim().to_string())
-        .filter(|l| !l.is_empty())
-        .or_else(|| state.cfg.language.clone());
-    // Request wins over the server-wide default; neither set leaves the model
-    // family's own behavior untouched.
-    let options = Arc::new(TranscribeOptions {
-        model,
-        task,
-        language: language.clone(),
-        target_language,
-        pnc: pnc.or(state.cfg.pnc),
-        itn: itn.or(state.cfg.itn),
-    });
+    })
+}
 
+async fn transcribe_chunks(
+    state: &AppState,
+    pcm: &[f32],
+    options: Arc<TranscribeOptions>,
+    model_info: Option<&ModelInfo>,
+) -> Result<Vec<Chunk>, ApiError> {
     let ranges = chunk_ranges(
-        &pcm,
-        state.chunk_max_sec_for_model(model_info.as_ref()),
+        pcm,
+        state.chunk_max_sec_for_model(model_info),
         state.cfg.vad_threshold,
     );
     // Shared so per-chunk blocking tasks borrow ranges without copying PCM.
-    let pcm = Arc::new(pcm);
-    let duration = samples_to_sec(pcm.len());
+    let pcm = Arc::new(pcm.to_vec());
     let mut chunks: Vec<Chunk> = Vec::with_capacity(ranges.len());
     for range in ranges {
         let span = samples_to_sec(range.start)..samples_to_sec(range.end);
         let transcript =
-            transcribe_range(&state, Arc::clone(&pcm), range, Arc::clone(&options)).await?;
+            transcribe_range(state, Arc::clone(&pcm), range, Arc::clone(&options)).await?;
         chunks.push(Chunk { span, transcript });
     }
+    Ok(chunks)
+}
 
-    Ok(match format {
+fn render(
+    chunks: &[Chunk],
+    task: Task,
+    format: ResponseFormat,
+    language: Option<String>,
+    target_language: Option<String>,
+    model_info: Option<&ModelInfo>,
+    duration: f32,
+) -> Response {
+    match format {
         ResponseFormat::Json => {
-            axum::Json(json!({ "text": verbose::joined_text(&chunks) })).into_response()
+            axum::Json(json!({ "text": verbose::joined_text(chunks) })).into_response()
         }
         ResponseFormat::VerboseJson => {
             let reported = match task {
-                Task::Transcribe => language.clone(),
+                Task::Transcribe => language,
                 // The text is in the target language, so saying the source
                 // language here would label English output as Russian.
-                Task::Translate => options
-                    .target_language
-                    .clone()
-                    .or_else(|| single_translate_target(model_info.as_ref())),
+                Task::Translate => target_language.or_else(|| single_translate_target(model_info)),
             };
-            axum::Json(verbose::body(&chunks, task, duration, reported.as_deref())).into_response()
+            axum::Json(verbose::body(chunks, task, duration, reported.as_deref())).into_response()
         }
-        ResponseFormat::Text => verbose::joined_text(&chunks).into_response(),
-    })
+        ResponseFormat::Text => verbose::joined_text(chunks).into_response(),
+    }
 }
 
 /// Refuse a translation the model cannot produce, before anything expensive
