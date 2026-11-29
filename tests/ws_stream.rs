@@ -4,6 +4,7 @@
 mod common;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use common::{auth_keys, cfg, sine_frame, spawn_app, spawn_app_with_cfg, spawn_fake_app};
 use futures_util::{SinkExt, StreamExt};
@@ -328,6 +329,66 @@ async fn stable_prefix_is_committed_after_agreement() {
     let final_msg = recv_event(&mut ws).await;
     assert_eq!(final_msg["type"], "final");
     assert_eq!(final_msg["text"], "hello world");
+    assert_server_closed(&mut ws).await;
+}
+
+/// A hypothesis that diverges from the agreed prefix drops the display-only
+/// commit instead of showing text the model no longer produces.
+#[tokio::test]
+async fn diverging_hypothesis_clears_the_stable_prefix() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&calls);
+    let engine = common::stub_engine(
+        vec![common::model("m")],
+        "stub",
+        move |_pcm, _options, _cancel| {
+            // Three agreeing decodes promote "hello"; the next one revises
+            // the whole utterance, which must clear the display-only commit.
+            let text = if counter.fetch_add(1, Ordering::SeqCst) < 3 {
+                "hello world"
+            } else {
+                "goodbye world"
+            };
+            Ok(Transcript::text_only(text))
+        },
+    );
+    let cfg = cfg(&[
+        "--parallel",
+        "2",
+        "--chunk-max-sec",
+        "3",
+        "--stream-window-sec",
+        "3",
+        "--stream-hop-sec",
+        "0.5",
+    ]);
+    let base = spawn_app_with_cfg(engine, auth_keys(&[]), cfg).await;
+    let mut ws = connect_ws(&base, None).await;
+
+    send_json(&mut ws, json!({"type": "start"})).await;
+    for _ in 0..3 {
+        ws.send(Message::Binary(sine_frame(8000).into()))
+            .await
+            .expect("send binary");
+        let frame = recv_json(&mut ws).await;
+        assert_eq!(frame["type"], "tentative");
+    }
+    ws.send(Message::Binary(sine_frame(8000).into()))
+        .await
+        .expect("send binary");
+    let revised = recv_json(&mut ws).await;
+    assert_eq!(revised["type"], "tentative");
+    assert_eq!(
+        revised["committed"], "",
+        "stable prefix survived a revision"
+    );
+    assert_eq!(revised["text"], "goodbye world");
+    assert_eq!(revised["tentative"], "goodbye world");
+
+    send_json(&mut ws, json!({"type": "stop"})).await;
+    let final_msg = recv_event(&mut ws).await;
+    assert_eq!(final_msg["type"], "final");
+    assert_eq!(final_msg["text"], "goodbye world");
     assert_server_closed(&mut ws).await;
 }
 

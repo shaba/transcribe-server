@@ -14,6 +14,7 @@
 //! window and re-decode only the uncommitted tail. Binary frames are only
 //! valid after start and must contain a whole number of PCM16LE samples.
 
+use std::ops::Range;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -263,7 +264,11 @@ struct ChunkedStream {
     window_sec: f32,
     window_len: usize,
     hop_len: usize,
-    buffer: Vec<f32>,
+    // Shared, not owned: a tentative decode hands the engine a range of this
+    // buffer, so the blocking call can borrow it without the stream copying
+    // the whole tail on every hop. `Arc::make_mut` only reallocates when a
+    // decode still holds a snapshot, which the awaited call rules out.
+    buffer: Arc<Vec<f32>>,
     committed: Vec<String>,
     last_preview: usize,
     stable_prefix: String,
@@ -285,7 +290,7 @@ impl ChunkedStream {
             window_sec,
             window_len,
             hop_len: window_samples(hop_sec),
-            buffer: Vec::new(),
+            buffer: Arc::new(Vec::new()),
             committed: Vec::new(),
             last_preview: 0,
             stable_prefix: String::new(),
@@ -301,18 +306,20 @@ impl ChunkedStream {
         bytes: Vec<u8>,
     ) -> Result<(), SessionEnd> {
         let pcm = pcm16_le(&bytes).map_err(SessionEnd::Error)?;
-        self.buffer.extend(pcm);
+        Arc::make_mut(&mut self.buffer).extend(pcm);
         // Commit full windows first; a silence near the window end is
         // preferred, otherwise the window edge cuts.
         while self.buffer.len() >= self.window_len {
             let cut = first_cut(&self.buffer, self.window_sec, self.state.cfg.vad_threshold);
-            let chunk: Vec<f32> = self.buffer.drain(..cut).collect();
             let state = self.state.clone();
             let options = Arc::clone(&self.options);
-            let text = match transcribe(&state, chunk, &options).await {
+            let text = match transcribe(&state, Arc::clone(&self.buffer), 0..cut, &options).await {
                 Ok(text) => text,
                 Err(end) => return Err(end),
             };
+            // Drain only after the decode returned, so its snapshot is gone
+            // and `make_mut` mutates in place instead of copying.
+            Arc::make_mut(&mut self.buffer).drain(..cut);
             self.committed.push(text.clone());
             self.stable_prefix.clear();
             self.pending_prefix.clear();
@@ -330,10 +337,12 @@ impl ChunkedStream {
         {
             let state = self.state.clone();
             let options = Arc::clone(&self.options);
-            let text = match transcribe(&state, self.buffer.clone(), &options).await {
-                Ok(text) => text,
-                Err(end) => return Err(end),
-            };
+            let tail_len = self.buffer.len();
+            let text =
+                match transcribe(&state, Arc::clone(&self.buffer), 0..tail_len, &options).await {
+                    Ok(text) => text,
+                    Err(end) => return Err(end),
+                };
             self.last_preview = self.buffer.len();
             let candidate = word_boundary(common_prefix(&self.last_hypothesis, &text)).to_string();
             let stable_before = self.stable_prefix.clone();
@@ -378,9 +387,10 @@ impl ChunkedStream {
     async fn finish(mut self, socket: &mut WebSocket) -> SessionEnd {
         if !self.buffer.is_empty() {
             let remainder = std::mem::take(&mut self.buffer);
+            let len = remainder.len();
             let state = self.state.clone();
             let options = Arc::clone(&self.options);
-            match transcribe(&state, remainder, &options).await {
+            match transcribe(&state, remainder, 0..len, &options).await {
                 Ok(text) => self.committed.push(text),
                 Err(end) => return end,
             }
@@ -564,13 +574,13 @@ fn parse_command(text: &str) -> Result<Command, String> {
 
 async fn transcribe(
     state: &AppState,
-    chunk: Vec<f32>,
+    pcm: Arc<Vec<f32>>,
+    range: Range<usize>,
     options: &Arc<TranscribeOptions>,
 ) -> Result<String, SessionEnd> {
-    let len = chunk.len();
     // The WS protocol carries text only; the transcript's timestamp rows,
-    // which are relative to this drained chunk, are dropped here.
-    exec::transcribe_range(state, Arc::new(chunk), 0..len, Arc::clone(options), true)
+    // which are relative to this range, are dropped here.
+    exec::transcribe_range(state, pcm, range, Arc::clone(options), true)
         .await
         .map(|transcript| transcript.text)
         .map_err(|e| SessionEnd::Error(e.message))
