@@ -41,7 +41,7 @@ pub struct AppState {
 impl AppState {
     pub fn new(engine: Arc<dyn SttEngine>, cfg: Arc<Config>) -> Self {
         let sem = Arc::new(tokio::sync::Semaphore::new(cfg.parallel));
-        let decode_sem = Arc::new(tokio::sync::Semaphore::new(cfg.parallel.max(2)));
+        let decode_sem = Arc::new(tokio::sync::Semaphore::new(request_concurrency(&cfg)));
         Self {
             engine,
             cfg,
@@ -63,12 +63,12 @@ impl AppState {
     /// only log a warning). The chunk lands strictly inside the window, see
     /// [`MODEL_WINDOW_MARGIN_SEC`].
     pub fn chunk_max_sec(&self, model: Option<&str>) -> f32 {
-        self.chunk_max_sec_for(self.engine.resolve_model(model).as_ref())
+        self.chunk_max_sec_for_model(self.engine.resolve_model(model).as_ref())
     }
 
     /// [`AppState::chunk_max_sec`] for a caller that already resolved the
     /// model, so a request path does not clone a ModelInfo twice.
-    pub fn chunk_max_sec_for(&self, model: Option<&crate::engine::ModelInfo>) -> f32 {
+    pub fn chunk_max_sec_for_model(&self, model: Option<&crate::engine::ModelInfo>) -> f32 {
         let configured = self.cfg.chunk_max_sec;
         match model.and_then(|m| m.max_audio_sec) {
             Some(limit) if limit > 0.0 => {
