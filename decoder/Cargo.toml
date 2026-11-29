@@ -10,4 +10,3 @@ crate-type = ["rlib", "cdylib"]
 
 [dependencies]
 ffmpeg-next = { version = "9.0.0", default-features = false, features = ["codec", "format", "software-resampling"] }
-tempfile = "3.27.0"

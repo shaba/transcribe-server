@@ -1,7 +1,6 @@
 //! FFmpeg fallback decoder, linked directly or loaded as a versioned C plugin.
 pub fn decode(data: &[u8]) -> Result<Vec<f32>, String> {
     use ffmpeg_next as ff;
-    use std::io::Write;
 
     static FFMPEG_INIT: std::sync::Once = std::sync::Once::new();
     FFMPEG_INIT.call_once(|| {
@@ -14,11 +13,12 @@ pub fn decode(data: &[u8]) -> Result<Vec<f32>, String> {
         e.to_string()
     }
 
-    // libav wants seekable input; a tempfile avoids unsafe in-memory AVIO.
-    let mut tmp = tempfile::NamedTempFile::new().map_err(dec_err)?;
-    tmp.write_all(data).map_err(dec_err)?;
-
-    let mut ictx = ff::format::input(&tmp.path()).map_err(dec_err)?;
+    // libav wants seekable input; a Cursor keeps it in memory, with no
+    // per-request tempfile to write, clean up, or leak on a hard exit.
+    let stream_io =
+        ff::format::context::StreamIo::from_read_seek(std::io::Cursor::new(data.to_vec()))
+            .map_err(dec_err)?;
+    let mut ictx = ff::format::input_from_stream(stream_io, None, None).map_err(dec_err)?;
     let stream = ictx
         .streams()
         .best(ff::media::Type::Audio)
