@@ -5,14 +5,14 @@
 //!              "pnc":true?,"itn":false?}
 //!   client -> binary PCM16LE mono 16 kHz frames (any framing)
 //!   client -> {"type":"stop"}
-//!   server -> {"type":"partial","text":"..."}   per drained chunk
-//!   server -> {"type":"final","text":"..."}     on stop, then server closes
+//!   server -> {"type":"tentative","text":"...","committed":"...","tentative":"..."}
+//!   server -> {"type":"partial","text":"...","committed":"...","tentative":""}
+//!   server -> {"type":"final","text":"...","committed":"...","tentative":""}
 //!   server -> {"type":"error","message":"..."}  on any error, then closes
 //!
-//! Binary frames are only valid after start and must contain a whole
-//! number of PCM16LE samples: a dangling odd byte is a protocol error.
-//! The final text is every partial text plus the remainder joined with
-//! a single space; empty chunk transcripts are skipped.
+//! Models with a native stream are fed directly; the rest use a commit
+//! window and re-decode only the uncommitted tail. Binary frames are only
+//! valid after start and must contain a whole number of PCM16LE samples.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -23,8 +23,9 @@ use axum::response::Response;
 use serde::Deserialize;
 use serde_json::json;
 
+use crate::api::{exec, join_parts};
 use crate::chunk::{first_cut, window_samples};
-use crate::engine::{StreamUpdate, SttStream, TranscribeOptions};
+use crate::engine::{StreamUpdate, SttStream, Task, TranscribeOptions};
 use crate::server::AppState;
 
 #[derive(Deserialize)]
@@ -48,8 +49,11 @@ enum SessionEnd {
     Disconnected,
 }
 
+/// Placeholder for callers that do not need an activity guard.
+struct NoGuard;
+
 pub async fn stream(State(state): State<AppState>, ws: WebSocketUpgrade) -> Response {
-    stream_with_guard(state, ws, ())
+    stream_with_guard(state, ws, NoGuard)
 }
 
 /// Keep the caller's activity guard alive through the upgrade and session.
@@ -235,7 +239,7 @@ async fn run_session(socket: &mut WebSocket, state: &AppState) -> SessionEnd {
         model: start.model,
         // Streaming dictation is transcription; a translation stream would
         // need a protocol for the target language and has no caller yet.
-        task: crate::engine::Task::Transcribe,
+        task: Task::Transcribe,
         language: start.language.or_else(|| state.cfg.language.clone()),
         target_language: None,
         pnc: start.pnc.or(state.cfg.pnc),
@@ -361,7 +365,7 @@ async fn run_session(socket: &mut WebSocket, state: &AppState) -> SessionEnd {
 
 /// The flicker-free committed prefix that tentative frames extend.
 fn committed_text(parts: &[String]) -> String {
-    crate::api::join_parts(parts.iter().map(String::as_str))
+    join_parts(parts.iter().map(String::as_str))
 }
 
 /// What the start frame asked for, before the server defaults are folded in.
@@ -429,7 +433,7 @@ async fn transcribe(
     let len = chunk.len();
     // The WS protocol carries text only; the transcript's timestamp rows,
     // which are relative to this drained chunk, are dropped here.
-    crate::api::exec::transcribe_range(state, Arc::new(chunk), 0..len, Arc::clone(options))
+    exec::transcribe_range(state, Arc::new(chunk), 0..len, Arc::clone(options))
         .await
         .map(|transcript| transcript.text)
         .map_err(|e| SessionEnd::Error(e.message))

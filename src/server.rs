@@ -9,9 +9,10 @@ use axum::middleware;
 use axum::routing::{get, post};
 use tower_http::timeout::RequestBodyDeadlineLayer;
 
+use crate::api::{health, models, stream, transcriptions};
 use crate::auth::{AuthKeys, require_api_key};
 use crate::config::Config;
-use crate::engine::SttEngine;
+use crate::engine::{ModelInfo, SttEngine};
 
 /// How long a request body may take to arrive, measured from the first byte
 /// of the body rather than reset by each chunk. The body limit bounds its
@@ -68,7 +69,7 @@ impl AppState {
 
     /// [`AppState::chunk_max_sec`] for a caller that already resolved the
     /// model, so a request path does not clone a ModelInfo twice.
-    pub fn chunk_max_sec_for_model(&self, model: Option<&crate::engine::ModelInfo>) -> f32 {
+    pub fn chunk_max_sec_for_model(&self, model: Option<&ModelInfo>) -> f32 {
         let configured = self.cfg.chunk_max_sec;
         match model.and_then(|m| m.max_audio_sec) {
             Some(limit) if limit > 0.0 => {
@@ -104,19 +105,13 @@ fn window_inside(limit: f64) -> f32 {
 /// Auth applies to /v1/* only; /health is open (llama.cpp style).
 pub fn build_router(state: AppState, keys: AuthKeys) -> Router {
     let v1 = Router::new()
-        .route("/v1/models", get(crate::api::models::list_models))
-        .route(
-            "/v1/audio/transcriptions",
-            post(crate::api::transcriptions::transcribe),
-        )
-        .route(
-            "/v1/audio/translations",
-            post(crate::api::transcriptions::translate),
-        )
-        .route("/v1/audio/stream", get(crate::api::stream::stream))
+        .route("/v1/models", get(models::list_models))
+        .route("/v1/audio/transcriptions", post(transcriptions::transcribe))
+        .route("/v1/audio/translations", post(transcriptions::translate))
+        .route("/v1/audio/stream", get(stream::stream))
         .layer(middleware::from_fn_with_state(keys, require_api_key));
     Router::new()
-        .route("/health", get(crate::api::health::health))
+        .route("/health", get(health::health))
         .merge(v1)
         .layer(DefaultBodyLimit::max(state.cfg.max_upload_mb * 1024 * 1024))
         .layer(RequestBodyDeadlineLayer::new(UPLOAD_BODY_TIMEOUT))

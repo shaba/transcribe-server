@@ -19,7 +19,7 @@ use serde_json::json;
 use crate::api::error::ApiError;
 use crate::api::exec::transcribe_range;
 use crate::api::verbose::{self, Chunk};
-use crate::audio::{decode_to_pcm_16k, samples_to_sec};
+use crate::audio::{AudioError, decode_to_pcm_16k, samples_to_sec};
 use crate::chunk::chunk_ranges;
 use crate::config::toggle;
 use crate::engine::{ModelInfo, Task, TranscribeOptions};
@@ -153,8 +153,8 @@ async fn handle(
     .await
     .map_err(|e| ApiError::internal(format!("decode task failed: {e}")))?
     .map_err(|e| match e {
-        crate::audio::AudioError::Unavailable => ApiError::internal(e.to_string()),
-        crate::audio::AudioError::Decode(detail) => {
+        AudioError::Unavailable => ApiError::internal(e.to_string()),
+        AudioError::Decode(detail) => {
             // libav messages can carry tempfile paths; keep them in the log.
             tracing::debug!(%detail, "audio decode failed");
             ApiError::bad_request("unsupported or corrupt audio")
