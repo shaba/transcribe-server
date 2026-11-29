@@ -41,6 +41,14 @@ jobs:
       - run: cargo check --no-default-features
       - run: cargo check --no-default-features --features lazy-ffmpeg
 
+  msrv:
+    runs-on: als-huge
+    steps:
+      - uses: actions/checkout@v7
+      - run: apt-get update && apt-get install -y rustup
+      - run: rustup toolchain install 1.93.0 --profile minimal
+      - run: rustup run 1.93.0 cargo check -p transcribe-server --no-default-features
+
   # Separate job: engine-transcribe builds the vendored C++ (cmake + g++),
   # which takes several minutes and shares nothing with the default-feature
   # build cache.

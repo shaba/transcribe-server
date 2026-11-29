@@ -18,14 +18,14 @@ lazy-ffmpeg = ["dep:libloading"]
 
 [dependencies]
 axum = { version = "0.8.9", features = ["multipart", "ws"] }
-clap = { version = "4.6.6", features = ["derive", "env"] }
+clap = { version = "4.6.10", features = ["derive", "env"] }
 transcribe-decoder = { version = "0.1.0", path = "decoder", optional = true }
 libloading = { version = "0.8.9", optional = true }
 hound = "3.5.1"
 serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.151"
-thiserror = "2.0.20"
-tokio = { version = "1.53.1", features = ["full"] }
+serde_json = "1.0.154"
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["full"] }
 tracing = "0.1.44"
 # tracing-log is a default feature, named explicitly because it is
 # load-bearing: it installs the log-to-tracing bridge that carries the
@@ -41,12 +41,12 @@ sha2 = "0.11.2"
 [dev-dependencies]
 futures-util = "0.3.34"
 tempfile = "3.27.0"
-reqwest = { version = "0.13.4", default-features = false, features = ["json", "multipart", "stream", "rustls"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "multipart", "stream", "rustls"] }
 tokio-tungstenite = "0.30.0"
 tower = { version = "0.5.3", features = ["util"] }
 
 [target.'cfg(unix)'.dependencies]
-libc = "0.2.189"
+libc = "0.2.191"
 
 # Linking mode 2 (see README "Linking modes"): build against a patched
 # transcribe.cpp checkout instead of crates.io. The patch only applies when the

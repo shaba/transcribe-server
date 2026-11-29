@@ -9,4 +9,4 @@ publish = false
 crate-type = ["rlib", "cdylib"]
 
 [dependencies]
-ffmpeg-next = { version = "9.0.0", default-features = false, features = ["codec", "format", "software-resampling"] }
+ffmpeg-next = { version = "9.1.0", default-features = false, features = ["codec", "format", "software-resampling"] }
