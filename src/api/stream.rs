@@ -366,10 +366,10 @@ impl ChunkedStream {
                 .strip_prefix(&self.stable_prefix)
                 .unwrap_or(&text)
                 .to_string();
-            if self.stable_prefix != stable_before || !volatile.trim().is_empty() {
-                if !send_event(socket, "tentative", &volatile, &display, &volatile).await {
-                    return Err(SessionEnd::Disconnected);
-                }
+            if (self.stable_prefix != stable_before || !volatile.trim().is_empty())
+                && !send_event(socket, "tentative", &volatile, &display, &volatile).await
+            {
+                return Err(SessionEnd::Disconnected);
             }
         }
         Ok(())
