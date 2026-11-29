@@ -42,9 +42,8 @@ impl ApiError {
         }
     }
 
-    /// A dependency the server cannot serve this request without, e.g. a
-    /// model that failed to load. Kept distinct from [`ApiError::busy`] so a
-    /// misconfiguration is not reported as transient overload.
+    /// The client did not finish sending the request body within the server's
+    /// deadline.
     pub fn timeout(msg: impl Into<String>) -> Self {
         Self {
             status: StatusCode::REQUEST_TIMEOUT,
@@ -53,6 +52,9 @@ impl ApiError {
         }
     }
 
+    /// A dependency the server cannot serve this request without, e.g. a
+    /// model that failed to load. Kept distinct from [`ApiError::busy`] so a
+    /// misconfiguration is not reported as transient overload.
     pub fn unavailable(msg: impl Into<String>) -> Self {
         Self {
             status: StatusCode::SERVICE_UNAVAILABLE,
