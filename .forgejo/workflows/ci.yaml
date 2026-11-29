@@ -41,17 +41,9 @@ jobs:
       - run: cargo check --no-default-features
       - run: cargo check --no-default-features --features lazy-ffmpeg
 
-  msrv:
-    runs-on: als-huge
-    steps:
-      - uses: actions/checkout@v7
-      - run: apt-get update && apt-get install -y rustup
-      - name: Check with Rust 1.93
-        run: |
-          export RUSTUP_HOME=/root/.rustup CARGO_HOME=/root/.cargo
-          rustup toolchain install 1.93.0 --profile minimal
-          export PATH=/root/.rustup/toolchains/1.93.0-x86_64-unknown-linux-gnu/bin:$PATH
-          cargo check -p transcribe-server --no-default-features
+  # The Rust 1.93 MSRV gate runs in GitHub CI: the ALT runner has no 1.93
+  # toolchain, and rustup toolchain downloads from this runner are not
+  # reliable. Keep this workflow to the jobs the ALT runner can complete.
 
   # Separate job: engine-transcribe builds the vendored C++ (cmake + g++),
   # which takes several minutes and shares nothing with the default-feature
