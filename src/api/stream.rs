@@ -25,7 +25,7 @@ use serde_json::json;
 
 use crate::api::{exec, join_parts};
 use crate::chunk::{first_cut, window_samples};
-use crate::engine::{StreamUpdate, SttStream, Task, TranscribeOptions};
+use crate::engine::{EngineError, StreamUpdate, SttStream, Task, TranscribeOptions};
 use crate::server::AppState;
 
 #[derive(Deserialize)]
@@ -103,27 +103,81 @@ fn pcm16_le(bytes: &[u8]) -> Result<Vec<f32>, String> {
         .collect())
 }
 
-async fn native_feed(
+async fn blocking_call<F>(
     stream: &Arc<Mutex<Box<dyn SttStream>>>,
-    pcm: Vec<f32>,
-) -> Result<StreamUpdate, SessionEnd> {
+    op: F,
+) -> Result<StreamUpdate, SessionEnd>
+where
+    F: FnOnce(&mut dyn SttStream) -> Result<StreamUpdate, EngineError> + Send + 'static,
+{
     let stream = Arc::clone(stream);
-    match tokio::task::spawn_blocking(move || crate::lock_unpoisoned(&stream).feed(&pcm)).await {
+    match tokio::task::spawn_blocking(move || op(&mut **crate::lock_unpoisoned(&stream))).await {
         Ok(Ok(update)) => Ok(update),
         Ok(Err(e)) => Err(SessionEnd::Error(e.to_string())),
         Err(e) => Err(SessionEnd::Error(format!("stream task failed: {e}"))),
     }
 }
 
+async fn native_feed(
+    stream: &Arc<Mutex<Box<dyn SttStream>>>,
+    pcm: Vec<f32>,
+) -> Result<StreamUpdate, SessionEnd> {
+    blocking_call(stream, move |stream| stream.feed(&pcm)).await
+}
+
 async fn native_finalize(
     stream: &Arc<Mutex<Box<dyn SttStream>>>,
 ) -> Result<StreamUpdate, SessionEnd> {
-    let stream = Arc::clone(stream);
-    match tokio::task::spawn_blocking(move || crate::lock_unpoisoned(&stream).finalize()).await {
-        Ok(Ok(update)) => Ok(update),
-        Ok(Err(e)) => Err(SessionEnd::Error(e.to_string())),
-        Err(e) => Err(SessionEnd::Error(format!("stream task failed: {e}"))),
+    blocking_call(stream, |stream| stream.finalize()).await
+}
+
+enum Incoming {
+    Binary(Vec<u8>),
+    Stop,
+}
+
+async fn next_message(socket: &mut WebSocket) -> Result<Message, SessionEnd> {
+    match tokio::time::timeout(READ_IDLE_TIMEOUT, socket.recv()).await {
+        Ok(Some(Ok(message))) => Ok(message),
+        Ok(Some(Err(_)) | None) => Err(SessionEnd::Disconnected),
+        Err(_) => Err(SessionEnd::Error("stream idle timeout".to_string())),
     }
+}
+
+/// Next binary frame or `stop`; close, ping, pong and duplicate start are
+/// resolved here so both stream paths share one protocol implementation.
+async fn next_command(socket: &mut WebSocket) -> Result<Incoming, SessionEnd> {
+    loop {
+        match next_message(socket).await? {
+            Message::Binary(bytes) => return Ok(Incoming::Binary(bytes.to_vec())),
+            Message::Text(text) => match parse_command(&text) {
+                Ok(Command::Stop) => return Ok(Incoming::Stop),
+                Ok(Command::Start { .. }) => {
+                    return Err(SessionEnd::Error("duplicate start".to_string()));
+                }
+                Err(message) => return Err(SessionEnd::Error(message)),
+            },
+            Message::Close(_) => return Err(SessionEnd::Disconnected),
+            Message::Ping(_) | Message::Pong(_) => {}
+        }
+    }
+}
+
+async fn send_event(
+    socket: &mut WebSocket,
+    kind: &str,
+    text: &str,
+    committed: &str,
+    tentative: &str,
+) -> bool {
+    let frame = json!({
+        "type": kind,
+        "text": text,
+        "committed": committed,
+        "tentative": tentative
+    })
+    .to_string();
+    socket.send(Message::Text(frame.into())).await.is_ok()
 }
 
 /// Native stream loop: the family's own committed/tentative split drives the
@@ -132,13 +186,8 @@ async fn run_native_stream(socket: &mut WebSocket, stream: Box<dyn SttStream>) -
     let stream = Arc::new(Mutex::new(stream));
     let mut last_committed = String::new();
     loop {
-        let msg = match tokio::time::timeout(READ_IDLE_TIMEOUT, socket.recv()).await {
-            Ok(Some(Ok(msg))) => msg,
-            Ok(Some(Err(_)) | None) => return SessionEnd::Disconnected,
-            Err(_) => return SessionEnd::Error("stream idle timeout".to_string()),
-        };
-        match msg {
-            Message::Binary(bytes) => {
+        match next_command(socket).await {
+            Ok(Incoming::Binary(bytes)) => {
                 let pcm = match pcm16_le(&bytes) {
                     Ok(pcm) => pcm,
                     Err(message) => return SessionEnd::Error(message),
@@ -154,41 +203,28 @@ async fn run_native_stream(socket: &mut WebSocket, stream: Box<dyn SttStream>) -
                         .unwrap_or(&update.committed)
                         .to_string();
                     last_committed = update.committed.clone();
-                    if !delta.is_empty() {
-                        let frame = json!({
-                            "type": "partial",
-                            "text": delta,
-                            "committed": update.committed,
-                            "tentative": ""
-                        })
-                        .to_string();
-                        if socket.send(Message::Text(frame.into())).await.is_err() {
-                            return SessionEnd::Disconnected;
-                        }
-                    }
-                }
-                if update.tentative_changed && !update.tentative.trim().is_empty() {
-                    let frame = json!({
-                        "type": "tentative",
-                        "text": update.tentative.clone(),
-                        "committed": update.committed,
-                        "tentative": update.tentative
-                    })
-                    .to_string();
-                    if socket.send(Message::Text(frame.into())).await.is_err() {
+                    if !delta.is_empty()
+                        && !send_event(socket, "partial", &delta, &update.committed, "").await
+                    {
                         return SessionEnd::Disconnected;
                     }
                 }
-            }
-            Message::Text(text) => match parse_command(&text) {
-                Ok(Command::Stop) => break,
-                Ok(Command::Start { .. }) => {
-                    return SessionEnd::Error("duplicate start".to_string());
+                if update.tentative_changed
+                    && !update.tentative.trim().is_empty()
+                    && !send_event(
+                        socket,
+                        "tentative",
+                        &update.tentative,
+                        &update.committed,
+                        &update.tentative,
+                    )
+                    .await
+                {
+                    return SessionEnd::Disconnected;
                 }
-                Err(message) => return SessionEnd::Error(message),
-            },
-            Message::Close(_) => return SessionEnd::Disconnected,
-            Message::Ping(_) | Message::Pong(_) => {}
+            }
+            Ok(Incoming::Stop) => break,
+            Err(end) => return end,
         }
     }
     let update = match native_finalize(&stream).await {
@@ -200,14 +236,7 @@ async fn run_native_stream(socket: &mut WebSocket, stream: Box<dyn SttStream>) -
     } else {
         update.full
     };
-    let frame = json!({
-        "type": "final",
-        "text": final_text.clone(),
-        "committed": final_text,
-        "tentative": ""
-    })
-    .to_string();
-    if socket.send(Message::Text(frame.into())).await.is_err() {
+    if !send_event(socket, "final", &final_text, &final_text, "").await {
         return SessionEnd::Disconnected;
     }
     SessionEnd::Completed
@@ -221,16 +250,7 @@ async fn run_session(socket: &mut WebSocket, state: &AppState) -> SessionEnd {
         Ok(Err(end)) => return end,
         Err(_) => return SessionEnd::Error("no start frame".to_string()),
     };
-    let options = Arc::new(TranscribeOptions {
-        model: start.model,
-        // Streaming dictation is transcription; a translation stream would
-        // need a protocol for the target language and has no caller yet.
-        task: Task::Transcribe,
-        language: start.language.or_else(|| state.cfg.language.clone()),
-        target_language: None,
-        pnc: start.pnc.or(state.cfg.pnc),
-        itn: start.itn.or(state.cfg.itn),
-    });
+    let options = Arc::new(start_options(state, start));
     // A model with a native stream owns the whole session: feed it directly
     // and let the family decide when text commits. GigaAM and whisper return
     // None here and take the chunked fallback below.
@@ -239,7 +259,31 @@ async fn run_session(socket: &mut WebSocket, state: &AppState) -> SessionEnd {
         Ok(None) => {}
         Err(e) => return SessionEnd::Error(e.to_string()),
     }
+    run_chunked_stream(socket, state, options).await
+}
 
+/// Fold the server defaults into the start frame. Kept separate so the
+/// protocol-to-options mapping can be unit-tested without a socket.
+fn start_options(state: &AppState, start: Start) -> TranscribeOptions {
+    TranscribeOptions {
+        model: start.model,
+        // Streaming dictation is transcription; a translation stream would
+        // need a protocol for the target language and has no caller yet.
+        task: Task::Transcribe,
+        language: start.language.or_else(|| state.cfg.language.clone()),
+        target_language: None,
+        pnc: start.pnc.or(state.cfg.pnc),
+        itn: start.itn.or(state.cfg.itn),
+    }
+}
+
+/// Fallback for families without a native stream: commit in windows and
+/// re-decode only the uncommitted tail.
+async fn run_chunked_stream(
+    socket: &mut WebSocket,
+    state: &AppState,
+    options: Arc<TranscribeOptions>,
+) -> SessionEnd {
     // The commit window is the operator's chunk length capped by the
     // streaming window: long-form models still get bounded re-decodes, and a
     // short --chunk-max-sec keeps its old per-chunk behaviour.
@@ -255,15 +299,8 @@ async fn run_session(socket: &mut WebSocket, state: &AppState) -> SessionEnd {
     // Samples already covered by the last tentative decode; reset on commit.
     let mut last_preview = 0usize;
     loop {
-        // A client that sends start and then vanishes keeps the engine lease
-        // (and, on-demand, the loaded model) until TCP notices. Bound it.
-        let msg = match tokio::time::timeout(READ_IDLE_TIMEOUT, socket.recv()).await {
-            Ok(Some(Ok(msg))) => msg,
-            Ok(Some(Err(_)) | None) => return SessionEnd::Disconnected,
-            Err(_) => return SessionEnd::Error("stream idle timeout".to_string()),
-        };
-        match msg {
-            Message::Binary(bytes) => {
+        match next_command(socket).await {
+            Ok(Incoming::Binary(bytes)) => {
                 let pcm = match pcm16_le(&bytes) {
                     Ok(pcm) => pcm,
                     Err(message) => return SessionEnd::Error(message),
@@ -280,14 +317,7 @@ async fn run_session(socket: &mut WebSocket, state: &AppState) -> SessionEnd {
                     };
                     committed.push(text.clone());
                     let display = committed_text(&committed);
-                    let frame = json!({
-                        "type": "partial",
-                        "text": text,
-                        "committed": display,
-                        "tentative": ""
-                    })
-                    .to_string();
-                    if socket.send(Message::Text(frame.into())).await.is_err() {
+                    if !send_event(socket, "partial", &text, &display, "").await {
                         return SessionEnd::Disconnected;
                     }
                     last_preview = 0;
@@ -303,28 +333,14 @@ async fn run_session(socket: &mut WebSocket, state: &AppState) -> SessionEnd {
                     last_preview = buffer.len();
                     if !text.trim().is_empty() {
                         let display = committed_text(&committed);
-                        let frame = json!({
-                            "type": "tentative",
-                            "text": text.clone(),
-                            "committed": display,
-                            "tentative": text
-                        })
-                        .to_string();
-                        if socket.send(Message::Text(frame.into())).await.is_err() {
+                        if !send_event(socket, "tentative", &text, &display, &text).await {
                             return SessionEnd::Disconnected;
                         }
                     }
                 }
             }
-            Message::Text(text) => match parse_command(&text) {
-                Ok(Command::Stop) => break,
-                Ok(Command::Start { .. }) => {
-                    return SessionEnd::Error("duplicate start".to_string());
-                }
-                Err(message) => return SessionEnd::Error(message),
-            },
-            Message::Close(_) => return SessionEnd::Disconnected,
-            Message::Ping(_) | Message::Pong(_) => {}
+            Ok(Incoming::Stop) => break,
+            Err(end) => return end,
         }
     }
 
@@ -336,14 +352,7 @@ async fn run_session(socket: &mut WebSocket, state: &AppState) -> SessionEnd {
         }
     }
     let final_text = committed_text(&committed);
-    let frame = json!({
-        "type": "final",
-        "text": final_text.clone(),
-        "committed": final_text,
-        "tentative": ""
-    })
-    .to_string();
-    if socket.send(Message::Text(frame.into())).await.is_err() {
+    if !send_event(socket, "final", &final_text, &final_text, "").await {
         return SessionEnd::Disconnected;
     }
     SessionEnd::Completed
