@@ -6,7 +6,7 @@ mod common;
 use std::sync::Arc;
 
 use clap::Parser;
-use common::{auth_keys, spawn_app_with_cfg, spawn_fake_app};
+use common::{auth_keys, sine_frame, spawn_app_with_cfg, spawn_fake_app};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::json;
 use tokio_tungstenite::tungstenite::Message;
@@ -33,16 +33,6 @@ async fn connect_ws(base: &str, bearer: Option<&str>) -> WsStream {
     }
     let (ws, _) = connect_async(request).await.expect("ws connect");
     ws
-}
-
-/// PCM16LE frame: `samples` i16 samples of a 440 Hz sine at half amplitude.
-fn sine_frame(samples: usize) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(samples * 2);
-    for k in 0..samples {
-        let v = (2.0 * std::f64::consts::PI * 440.0 * k as f64 / 16_000.0).sin() * 0.5;
-        bytes.extend_from_slice(&((v * 32767.0) as i16).to_le_bytes());
-    }
-    bytes
 }
 
 async fn send_json(ws: &mut WsStream, value: serde_json::Value) {

@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 //! Shared integration-test helpers: spawn the app on an ephemeral port
 //! with FakeEngine and configurable auth keys.
 
@@ -40,4 +42,19 @@ pub async fn spawn_app_with_cfg(
 
 pub async fn spawn_fake_app(keys: AuthKeys) -> String {
     spawn_app(Arc::new(FakeEngine), keys).await
+}
+
+/// Parse a response body as JSON, with one failure message across tests.
+pub async fn json_body(resp: reqwest::Response) -> serde_json::Value {
+    resp.json().await.expect("JSON body")
+}
+
+/// PCM16LE frame: `samples` i16 samples of a 440 Hz sine at half amplitude.
+pub fn sine_frame(samples: usize) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(samples * 2);
+    for k in 0..samples {
+        let value = (2.0 * std::f64::consts::PI * 440.0 * k as f64 / 16_000.0).sin() * 0.5;
+        bytes.extend_from_slice(&((value * 32767.0) as i16).to_le_bytes());
+    }
+    bytes
 }

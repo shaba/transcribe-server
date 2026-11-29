@@ -6,7 +6,7 @@ mod common;
 use std::sync::Arc;
 
 use clap::Parser;
-use common::{auth_keys, spawn_app, spawn_app_with_cfg, spawn_fake_app};
+use common::{auth_keys, json_body, spawn_app, spawn_app_with_cfg, spawn_fake_app};
 use transcribe_server::config::Config;
 use transcribe_server::engine::fake::FakeEngine;
 use transcribe_server::engine::{
@@ -18,7 +18,7 @@ async fn health_reports_ok_backend_and_models() {
     let base = spawn_fake_app(auth_keys(&[])).await;
     let resp = reqwest::get(format!("{base}/health")).await.expect("GET");
     assert_eq!(resp.status(), 200);
-    let json: serde_json::Value = resp.json().await.expect("JSON body");
+    let json = json_body(resp).await;
     assert_eq!(json["status"], "ok");
     assert_eq!(json["backend"], "fake");
     assert_eq!(json["models"], serde_json::json!(["fake-model"]));
@@ -31,7 +31,7 @@ async fn models_returns_openai_style_list() {
         .await
         .expect("GET");
     assert_eq!(resp.status(), 200);
-    let json: serde_json::Value = resp.json().await.expect("JSON body");
+    let json = json_body(resp).await;
     assert_eq!(json["object"], "list");
     assert_eq!(json["data"][0]["id"], "fake-model");
     assert_eq!(json["data"][0]["object"], "model");
@@ -47,7 +47,7 @@ async fn models_carry_the_reported_capabilities() {
     let resp = reqwest::get(format!("{base}/v1/models"))
         .await
         .expect("GET");
-    let json: serde_json::Value = resp.json().await.expect("JSON body");
+    let json = json_body(resp).await;
     let model = &json["data"][0];
     assert_eq!(model["languages"], serde_json::json!(["en", "ru"]));
     assert_eq!(model["supports_translate"], true);
@@ -66,7 +66,7 @@ async fn models_without_key_is_401_when_keys_configured() {
         .await
         .expect("GET");
     assert_eq!(resp.status(), 401);
-    let json: serde_json::Value = resp.json().await.expect("JSON body");
+    let json = json_body(resp).await;
     assert_eq!(json["error"]["type"], "authentication_error");
 }
 
@@ -145,7 +145,7 @@ async fn translations_ask_the_engine_for_the_translate_task() {
     let form = transcription_form(wav_16k_mono(0.1), "a.wav");
     let resp = post_audio(&base, "translations", form, None).await;
     assert_eq!(resp.status(), 200);
-    let json: serde_json::Value = resp.json().await.expect("JSON body");
+    let json = json_body(resp).await;
     let text = json["text"].as_str().expect("text field");
     assert!(text.contains(":translate=auto"), "unexpected text: {text}");
 }
@@ -158,7 +158,7 @@ async fn translations_pass_the_requested_target_language() {
     let form = transcription_form(wav_16k_mono(0.1), "a.wav").text("target_language", "en");
     let resp = post_audio(&base, "translations", form, None).await;
     assert_eq!(resp.status(), 200);
-    let json: serde_json::Value = resp.json().await.expect("JSON body");
+    let json = json_body(resp).await;
     let text = json["text"].as_str().expect("text field");
     assert!(text.contains(":translate=en"), "unexpected text: {text}");
 }
@@ -170,7 +170,7 @@ async fn translations_verbose_json_reports_the_translate_task() {
         transcription_form(wav_16k_mono(0.1), "a.wav").text("response_format", "verbose_json");
     let resp = post_audio(&base, "translations", form, None).await;
     assert_eq!(resp.status(), 200);
-    let json: serde_json::Value = resp.json().await.expect("JSON body");
+    let json = json_body(resp).await;
     assert_eq!(json["task"], "translate");
 }
 
@@ -190,7 +190,7 @@ async fn transcriptions_never_ask_for_translation() {
     let form = transcription_form(wav_16k_mono(0.1), "a.wav").text("target_language", "en");
     let resp = post_transcription(&base, form, None).await;
     assert_eq!(resp.status(), 200);
-    let json: serde_json::Value = resp.json().await.expect("JSON body");
+    let json = json_body(resp).await;
     let text = json["text"].as_str().expect("text field");
     assert!(!text.contains(":translate"), "unexpected text: {text}");
 }
@@ -206,7 +206,7 @@ async fn transcriptions_pnc_and_itn_fields_reach_the_engine() {
         .text("itn", "true");
     let resp = post_transcription(&base, form, None).await;
     assert_eq!(resp.status(), 200);
-    let json: serde_json::Value = resp.json().await.expect("JSON body");
+    let json = json_body(resp).await;
     let text = json["text"].as_str().expect("text field");
     assert!(text.contains(":pnc=off"), "unexpected text: {text}");
     assert!(text.contains(":itn=on"), "unexpected text: {text}");
@@ -223,14 +223,14 @@ async fn transcriptions_pnc_falls_back_to_the_server_default() {
 
     let resp =
         post_transcription(&base, transcription_form(wav_16k_mono(0.1), "a.wav"), None).await;
-    let json: serde_json::Value = resp.json().await.expect("JSON body");
+    let json = json_body(resp).await;
     let text = json["text"].as_str().expect("text field").to_string();
     assert!(text.contains(":pnc=on"), "unexpected text: {text}");
     assert!(text.contains(":itn=off"), "unexpected text: {text}");
 
     let form = transcription_form(wav_16k_mono(0.1), "a.wav").text("pnc", "off");
     let resp = post_transcription(&base, form, None).await;
-    let json: serde_json::Value = resp.json().await.expect("JSON body");
+    let json = json_body(resp).await;
     let text = json["text"].as_str().expect("text field").to_string();
     assert!(text.contains(":pnc=off"), "unexpected text: {text}");
 }
@@ -250,7 +250,7 @@ async fn transcriptions_bad_toggle_before_the_file_still_answers_json() {
     );
     let resp = post_transcription(&base, form, None).await;
     assert_eq!(resp.status(), 400);
-    let json: serde_json::Value = resp.json().await.expect("JSON body");
+    let json = json_body(resp).await;
     let message = json["error"]["message"].as_str().expect("message");
     assert!(message.contains("pnc"), "unexpected message: {message}");
 }
@@ -261,7 +261,7 @@ async fn transcriptions_unparsable_toggle_is_400() {
     let form = transcription_form(wav_16k_mono(0.1), "a.wav").text("pnc", "maybe");
     let resp = post_transcription(&base, form, None).await;
     assert_eq!(resp.status(), 400);
-    let json: serde_json::Value = resp.json().await.expect("JSON body");
+    let json = json_body(resp).await;
     assert_eq!(json["error"]["type"], "invalid_request_error");
     let message = json["error"]["message"].as_str().expect("message");
     assert!(message.contains("pnc"), "unexpected message: {message}");
@@ -295,7 +295,7 @@ async fn openai_contract_webm_multipart_returns_json_text() {
             .expect("header str"),
         "application/json"
     );
-    let json: serde_json::Value = resp.json().await.expect("JSON body");
+    let json = json_body(resp).await;
     let text = json["text"].as_str().expect("text field");
     assert!(!text.is_empty());
     assert!(
@@ -331,7 +331,7 @@ async fn transcriptions_without_file_is_400() {
     let form = reqwest::multipart::Form::new().text("model", "whatever");
     let resp = post_transcription(&base, form, None).await;
     assert_eq!(resp.status(), 400);
-    let json: serde_json::Value = resp.json().await.expect("JSON body");
+    let json = json_body(resp).await;
     assert_eq!(json["error"]["type"], "invalid_request_error");
 }
 
@@ -344,7 +344,7 @@ async fn transcriptions_garbage_file_is_400() {
     let form = transcription_form(b"definitely not audio".to_vec(), "audio.webm");
     let resp = post_transcription(&base, form, None).await;
     assert_eq!(resp.status(), 400);
-    let json: serde_json::Value = resp.json().await.expect("JSON body");
+    let json = json_body(resp).await;
     assert_eq!(json["error"]["type"], "invalid_request_error");
 }
 
@@ -354,7 +354,7 @@ async fn transcriptions_wav_fastpath_through_full_http_path() {
     let form = transcription_form(wav_16k_mono(1.0), "audio.wav").text("model", "m1");
     let resp = post_transcription(&base, form, None).await;
     assert_eq!(resp.status(), 200);
-    let json: serde_json::Value = resp.json().await.expect("JSON body");
+    let json = json_body(resp).await;
     assert_eq!(json["text"], "fake:m1:16000");
 }
 
@@ -368,7 +368,7 @@ async fn transcriptions_verbose_json_has_openai_shape() {
         .text("response_format", "verbose_json");
     let resp = post_transcription(&base, form, None).await;
     assert_eq!(resp.status(), 200);
-    let json: serde_json::Value = resp.json().await.expect("JSON body");
+    let json = json_body(resp).await;
     assert_eq!(json["task"], "transcribe");
     assert_eq!(json["language"], "ru");
     assert_eq!(json["duration"], 1.0);
@@ -404,7 +404,7 @@ async fn transcriptions_verbose_json_timestamps_are_absolute_across_chunks() {
         transcription_form(wav_16k_mono(2.0), "audio.wav").text("response_format", "verbose_json");
     let resp = post_transcription(&base, form, None).await;
     assert_eq!(resp.status(), 200);
-    let json: serde_json::Value = resp.json().await.expect("JSON body");
+    let json = json_body(resp).await;
 
     assert_eq!(json["duration"], 2.0);
     let segments = json["segments"].as_array().expect("segments array");
@@ -449,7 +449,7 @@ async fn transcriptions_default_json_carries_no_timestamps() {
     let form = transcription_form(wav_16k_mono(1.0), "audio.wav");
     let resp = post_transcription(&base, form, None).await;
     assert_eq!(resp.status(), 200);
-    let json: serde_json::Value = resp.json().await.expect("JSON body");
+    let json = json_body(resp).await;
     assert_eq!(json["text"], "fake:default:16000");
     assert_eq!(
         json.as_object().expect("object").len(),
@@ -464,7 +464,7 @@ async fn transcriptions_unknown_response_format_is_400() {
     let form = transcription_form(wav_16k_mono(1.0), "audio.wav").text("response_format", "srt");
     let resp = post_transcription(&base, form, None).await;
     assert_eq!(resp.status(), 400);
-    let json: serde_json::Value = resp.json().await.expect("JSON body");
+    let json = json_body(resp).await;
     assert_eq!(json["error"]["type"], "invalid_request_error");
 }
 
@@ -474,7 +474,7 @@ async fn transcriptions_without_key_is_401_when_keys_configured() {
     let form = transcription_form(wav_16k_mono(0.1), "audio.wav");
     let resp = post_transcription(&base, form, None).await;
     assert_eq!(resp.status(), 401);
-    let json: serde_json::Value = resp.json().await.expect("JSON body");
+    let json = json_body(resp).await;
     assert_eq!(json["error"]["type"], "authentication_error");
 }
 
@@ -489,7 +489,7 @@ async fn transcriptions_oversized_body_is_413_with_api_error_shape() {
     let form = transcription_form(wav_16k_mono(70.0), "audio.wav");
     let resp = post_transcription(&base, form, None).await;
     assert_eq!(resp.status(), 413);
-    let json: serde_json::Value = resp.json().await.expect("JSON body");
+    let json = json_body(resp).await;
     assert_eq!(json["error"]["type"], "invalid_request_error");
     assert!(
         json["error"]["message"]
@@ -621,7 +621,7 @@ async fn an_impossible_translation_is_refused_before_the_audio_is_decoded() {
     let form = transcription_form(b"not audio at all".to_vec(), "a.wav");
     let resp = post_audio(&base, "translations", form, None).await;
     assert_eq!(resp.status(), 400);
-    let json: serde_json::Value = resp.json().await.expect("JSON body");
+    let json = json_body(resp).await;
     let message = json["error"]["message"].as_str().expect("message");
     assert!(
         message.contains("cannot translate"),
@@ -642,7 +642,7 @@ async fn a_refusal_names_the_alias_and_the_model_it_resolved_to() {
     let form = transcription_form(wav_16k_mono(0.1), "a.wav").text("model", "whispr");
     let resp = post_audio(&base, "translations", form, None).await;
     assert_eq!(resp.status(), 400);
-    let json: serde_json::Value = resp.json().await.expect("JSON body");
+    let json = json_body(resp).await;
     let message = json["error"]["message"].as_str().expect("message");
     assert!(message.contains("whispr"), "unexpected message: {message}");
     assert!(message.contains("gigaam"), "unexpected message: {message}");
@@ -663,7 +663,7 @@ async fn a_target_language_matches_regardless_of_case_and_spacing() {
         let form = transcription_form(wav_16k_mono(0.1), "a.wav").text("target_language", spelling);
         let resp = post_audio(&base, "translations", form, None).await;
         assert_eq!(resp.status(), 200, "rejected target_language={spelling}");
-        let json: serde_json::Value = resp.json().await.expect("JSON body");
+        let json = json_body(resp).await;
         // The engine gets the model's own spelling, not the caller's: it is
         // the library that decides what code it accepts, and it was never
         // asked about "EN".
@@ -686,7 +686,7 @@ async fn a_target_language_the_model_does_not_list_is_refused() {
     let form = transcription_form(wav_16k_mono(0.1), "a.wav").text("target_language", "fr");
     let resp = post_audio(&base, "translations", form, None).await;
     assert_eq!(resp.status(), 400);
-    let json: serde_json::Value = resp.json().await.expect("JSON body");
+    let json = json_body(resp).await;
     let message = json["error"]["message"].as_str().expect("message");
     assert!(message.contains("fr"), "unexpected message: {message}");
 }
@@ -722,7 +722,7 @@ async fn translations_verbose_json_reports_the_produced_language() {
         .text("response_format", "verbose_json");
     let resp = post_audio(&base, "translations", form, None).await;
     assert_eq!(resp.status(), 200);
-    let json: serde_json::Value = resp.json().await.expect("JSON body");
+    let json = json_body(resp).await;
     assert_eq!(json["task"], "translate");
     assert_eq!(json["language"], "en");
 }
