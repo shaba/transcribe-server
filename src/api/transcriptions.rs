@@ -9,6 +9,7 @@
 //! handler because only the task differs.
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use axum::extract::multipart::MultipartError;
 use axum::extract::{Multipart, State};
@@ -25,8 +26,13 @@ use crate::config::toggle;
 use crate::engine::{ModelInfo, Task, TranscribeOptions};
 use crate::server::AppState;
 
-/// How long an upload may wait for a decode permit before 503.
-const DECODE_QUEUE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+/// Hard ceiling on one decode. libav can block indefinitely on crafted input,
+/// and nothing interrupts a codec once it is inside its decode loop: the
+/// `AVIOInterruptCB` only aborts stream I/O, which here reads an in-memory
+/// cursor and never blocks. The deadline covers a worker picking up the job and
+/// the decode itself. A request that cannot finish in time gives up on its
+/// result, and the thread is abandoned, since libav cannot be cancelled.
+const DECODE_HARD_TIMEOUT: Duration = Duration::from_secs(120);
 
 enum ResponseFormat {
     Json,
@@ -211,31 +217,81 @@ fn resolve_target_language(
     }
 }
 
-/// Decoding (tempfile + libav) is CPU/IO-bound: keep it off the async runtime
-/// threads. The permit bounds concurrent tempfiles and buffered decoded audio;
-/// the engine permit is taken only after this.
+/// Decoding (libav) is CPU/IO-bound: keep it off the async runtime threads.
+/// A `decode_threads` permit is moved into the blocking closure and released
+/// only when the thread really returns. That caps stranded decode threads at
+/// the pool capacity (which has headroom over the request bound); an exhausted
+/// pool answers 503 instead of piling onto the shared blocking pool.
 async fn decode_upload(state: &AppState, file: axum::body::Bytes) -> Result<Vec<f32>, ApiError> {
-    let decode_permit = tokio::time::timeout(
-        DECODE_QUEUE_TIMEOUT,
-        state.decode_sem.clone().acquire_owned(),
-    )
-    .await
-    .map_err(|_| ApiError::busy())?
-    .map_err(|_| ApiError::internal("decode queue closed"))?;
-    tokio::task::spawn_blocking(move || {
-        let _permit = decode_permit;
+    let thread_permit = state
+        .decode_threads
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| ApiError::busy())?;
+    match bounded_blocking(DECODE_HARD_TIMEOUT, move || {
+        // Released only when the thread really returns, even after this
+        // request has stopped waiting for it.
+        let _thread_permit = thread_permit;
         decode_to_pcm_16k(&file)
     })
     .await
-    .map_err(|e| ApiError::internal(format!("decode task failed: {e}")))?
-    .map_err(|e| match e {
-        AudioError::Unavailable => ApiError::internal(e.to_string()),
-        AudioError::Decode(detail) => {
-            // libav messages can carry tempfile paths; keep them in the log.
-            tracing::debug!(%detail, "audio decode failed");
-            ApiError::bad_request("unsupported or corrupt audio")
+    {
+        Some(Ok(Ok(pcm))) => Ok(pcm),
+        Some(Ok(Err(e))) => Err(match e {
+            AudioError::Unavailable => ApiError::internal(e.to_string()),
+            AudioError::Decode(detail) => {
+                // libav messages can carry decoder details; keep them in the log.
+                tracing::debug!(%detail, "audio decode failed");
+                ApiError::bad_request("unsupported or corrupt audio")
+            }
+        }),
+        Some(Err(join)) => Err(ApiError::internal(format!("decode task failed: {join}"))),
+        None => Err(ApiError::internal("audio decode timed out")),
+    }
+}
+
+/// Run `work` on the blocking pool, giving up after `timeout` once it starts.
+/// `None` means the deadline passed. The abandoned thread keeps running and
+/// keeps whatever permit its closure holds.
+async fn bounded_blocking<T, F>(
+    timeout: Duration,
+    work: F,
+) -> Option<Result<T, tokio::task::JoinError>>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let mut task = tokio::task::spawn_blocking(move || {
+        let _ = started_tx.send(Instant::now());
+        work()
+    });
+    // The deadline starts when the closure actually runs: a decode waiting for
+    // a blocking thread must not spend its budget waiting.
+    let started = match tokio::time::timeout(timeout, started_rx).await {
+        Ok(Ok(started)) => started,
+        // The task was dropped before it ran (shutdown); surface the join error.
+        Ok(Err(_)) => return Some(task.await),
+        // Never got a thread within the whole deadline.
+        Err(_) => {
+            tracing::error!(
+                ?timeout,
+                "audio decode never started within its deadline; abandoning it"
+            );
+            return None;
         }
-    })
+    };
+    let remaining = timeout.saturating_sub(started.elapsed());
+    match tokio::time::timeout(remaining, &mut task).await {
+        Ok(joined) => Some(joined),
+        Err(_) => {
+            tracing::error!(
+                ?timeout,
+                "audio decode exceeded its deadline; abandoning the thread"
+            );
+            None
+        }
+    }
 }
 
 async fn transcribe_chunks(
@@ -351,5 +407,79 @@ fn multipart_error(err: MultipartError, limit_mb: usize) -> ApiError {
         StatusCode::PAYLOAD_TOO_LARGE => ApiError::too_large(limit_mb),
         StatusCode::REQUEST_TIMEOUT => ApiError::timeout("request body timed out"),
         _ => ApiError::bad_request(format!("invalid multipart body: {}", err.body_text())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::fake::FakeEngine;
+    use clap::Parser;
+
+    /// A decode that never returns is abandoned after the deadline, while its
+    /// thread retains the permit that bounds how many can be stranded.
+    #[tokio::test]
+    async fn a_stuck_decode_is_abandoned_and_keeps_its_thread_permit() {
+        let threads = Arc::new(tokio::sync::Semaphore::new(1));
+        let thread_permit = threads.clone().acquire_owned().await.expect("permit");
+        // The closure blocks until the test releases it, so only the deadline
+        // can end the wait.
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let result = bounded_blocking(Duration::from_millis(50), move || {
+            let _thread_permit = thread_permit;
+            let _ = release_rx.recv();
+        })
+        .await;
+        assert!(result.is_none(), "the deadline did not fire");
+        assert!(
+            threads.clone().try_acquire_owned().is_err(),
+            "the stranded thread must keep its thread permit"
+        );
+        drop(release_tx);
+        let reclaimed =
+            tokio::time::timeout(Duration::from_secs(2), threads.clone().acquire_owned()).await;
+        assert!(
+            reclaimed.is_ok(),
+            "the finished thread must release its permit"
+        );
+    }
+
+    /// A decode that finishes inside its deadline releases its permit.
+    #[tokio::test]
+    async fn a_finished_decode_releases_its_permit() {
+        let threads = Arc::new(tokio::sync::Semaphore::new(1));
+        let thread_permit = threads.clone().acquire_owned().await.expect("permit");
+        let result = bounded_blocking(Duration::from_secs(1), move || {
+            let _thread_permit = thread_permit;
+            Ok::<_, String>(7)
+        })
+        .await;
+        assert!(matches!(result, Some(Ok(Ok(7)))));
+        assert!(
+            threads.clone().try_acquire_owned().is_ok(),
+            "the finished thread must release its permit"
+        );
+    }
+
+    /// With every decode thread stuck, a new upload answers 503 instead of
+    /// piling onto the shared blocking pool.
+    #[tokio::test]
+    async fn an_exhausted_thread_pool_answers_busy() {
+        let cfg = Arc::new(crate::config::Config::try_parse_from(["ts"]).expect("config"));
+        let state = crate::server::AppState::new(Arc::new(FakeEngine), cfg);
+        let held: Vec<_> = (0..state.decode_threads.available_permits())
+            .map(|_| {
+                state
+                    .decode_threads
+                    .clone()
+                    .try_acquire_owned()
+                    .expect("permit")
+            })
+            .collect();
+        let err = decode_upload(&state, axum::body::Bytes::new())
+            .await
+            .expect_err("decode must be refused");
+        assert_eq!(err.status, StatusCode::SERVICE_UNAVAILABLE);
+        drop(held);
     }
 }

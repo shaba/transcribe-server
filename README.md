@@ -500,12 +500,14 @@ the limit only ever binds on raw WAV.
 
 The limit is also the memory guard, because the request body is buffered
 whole: the multipart field is collected into one buffer, and everything except
-the 16 kHz mono WAV fast path is then written to a tempfile for libav. Peak
-resident memory per in-flight upload is therefore roughly the body size plus
-the decoded PCM (16 kHz mono f32 = 3.8 MB per minute, ~230 MB per hour). Raise
-the limit only together with the RAM to back it; the alternative — streaming
-the upload straight to a tempfile so the body never has to fit in memory — is
-a TODO, not something the limit currently assumes.
+the 16 kHz mono WAV fast path is decoded from that buffer in memory. libav
+reads a cursor that copies the buffer, so the body exists twice while a decode
+runs; peak resident memory per in-flight upload is therefore about twice the
+body size plus the decoded PCM (16 kHz mono f32 = 3.8 MB per minute, ~230 MB
+per hour). A decode that libav never returns from is abandoned after two
+minutes: its thread and both buffers stay alive until the codec returns
+(bounded by the decode pool), and further uploads are refused with 503 once
+that pool is full. Raise the limit only together with the RAM to back it.
 
 ### WS /v1/audio/stream
 

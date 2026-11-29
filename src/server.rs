@@ -21,11 +21,18 @@ use crate::engine::{ModelInfo, SttEngine};
 pub const UPLOAD_BODY_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// Concurrent API requests one server admits. Each upload buffers up to
-/// `max_upload_mb` and gets a libav tempfile before the engine permit is
-/// taken, so this is the real bound on peak upload memory and tempfiles.
+/// `max_upload_mb` and is decoded from that buffer in memory, so this bounds
+/// admitted requests. A decode abandoned past its hard deadline keeps its own
+/// buffers until libav returns, which `AppState::decode_threads` bounds.
 pub fn request_concurrency(cfg: &Config) -> usize {
     cfg.parallel.max(2)
 }
+
+/// Extra decode threads allowed to be stranded by a hung libav call before the
+/// pool answers 503. A stranded thread keeps the upload (which the decoder
+/// copies again into its cursor) and its growing PCM buffer, so this stays
+/// small.
+const DECODE_HANG_HEADROOM: usize = 2;
 
 /// The body limit, upload deadline and request concurrency shared by the
 /// eager and on-demand routers, so their limits cannot drift apart.
@@ -46,21 +53,25 @@ pub struct AppState {
     pub engine: Arc<dyn SttEngine>,
     pub cfg: Arc<Config>,
     pub sem: Arc<tokio::sync::Semaphore>, // permits = cfg.parallel
-    /// Bounds concurrent uploads being decoded: each holds the whole body in
-    /// memory plus a libav tempfile, and the engine semaphore is acquired
-    /// only after decode.
-    pub decode_sem: Arc<tokio::sync::Semaphore>,
+    /// Live decode threads. A thread libav never returns from keeps its permit
+    /// until it ends, so a crafted file cannot strand an unbounded number of
+    /// blocking threads. Capacity leaves headroom over `request_concurrency`
+    /// so one hung decode does not use up the whole quota; an exhausted pool
+    /// answers 503.
+    pub decode_threads: Arc<tokio::sync::Semaphore>,
 }
 
 impl AppState {
     pub fn new(engine: Arc<dyn SttEngine>, cfg: Arc<Config>) -> Self {
         let sem = Arc::new(tokio::sync::Semaphore::new(cfg.parallel));
-        let decode_sem = Arc::new(tokio::sync::Semaphore::new(request_concurrency(&cfg)));
+        let decode_threads = Arc::new(tokio::sync::Semaphore::new(
+            request_concurrency(&cfg) + DECODE_HANG_HEADROOM,
+        ));
         Self {
             engine,
             cfg,
             sem,
-            decode_sem,
+            decode_threads,
         }
     }
 
