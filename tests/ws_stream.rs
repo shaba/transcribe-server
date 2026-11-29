@@ -14,8 +14,8 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 use transcribe_server::engine::fake::FakeEngine;
 use transcribe_server::engine::{
-    CancelFlag, EngineError, ModelInfo, StreamUpdate, SttEngine, SttStream, TranscribeOptions,
-    Transcript,
+    CancelFlag, EngineError, ModelInfo, StreamUpdate, SttEngine, SttStream, TimedSpan,
+    TranscribeOptions, Transcript,
 };
 
 type WsStream = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
@@ -392,6 +392,76 @@ async fn diverging_hypothesis_clears_the_stable_prefix() {
     assert_server_closed(&mut ws).await;
 }
 
+/// An agreed prefix is placed in the audio with token timestamps: its samples
+/// are dropped, so later tail decodes see a shorter buffer than the one that
+/// kept growing before. The trimmed prefix is delivered as a `partial` frame so
+/// a client that appends `partial.text` keeps it.
+#[tokio::test]
+async fn stable_prefix_drops_the_audio_it_covers() {
+    let seen = Arc::new(std::sync::Mutex::new(Vec::<usize>::new()));
+    let recorder = Arc::clone(&seen);
+    let engine = common::stub_engine(
+        vec![common::model("m")],
+        "stub",
+        move |pcm, _options, _cancel| {
+            recorder.lock().unwrap().push(pcm.len());
+            Ok(Transcript {
+                text: "hello world".to_string(),
+                tokens: vec![
+                    TimedSpan {
+                        start: 0.0,
+                        end: 0.4,
+                        text: "\u{2581}hello".to_string(),
+                    },
+                    TimedSpan {
+                        start: 0.4,
+                        end: 0.8,
+                        text: "\u{2581}world".to_string(),
+                    },
+                ],
+                ..Transcript::default()
+            })
+        },
+    );
+    let cfg = cfg(&[
+        "--parallel",
+        "2",
+        "--stream-window-sec",
+        "5",
+        "--stream-hop-sec",
+        "0.5",
+    ]);
+    let base = spawn_app_with_cfg(engine, auth_keys(&[]), cfg).await;
+    let mut ws = connect_ws(&base, None).await;
+
+    send_json(&mut ws, json!({"type": "start"})).await;
+    for hop in 0..4 {
+        ws.send(Message::Binary(sine_frame(8000).into()))
+            .await
+            .expect("send binary");
+        let msg = recv_json(&mut ws).await;
+        if hop == 2 {
+            // Third decode agrees on "hello" and the token times place it:
+            // the prefix is committed as a partial, then the volatile tail is
+            // reported as a tentative.
+            assert_eq!(msg["type"], "partial");
+            assert_eq!(msg["text"], "hello");
+            assert_eq!(msg["committed"], "hello");
+            let tentative = recv_json(&mut ws).await;
+            assert_eq!(tentative["type"], "tentative");
+            assert_eq!(tentative["committed"], "hello");
+        } else {
+            assert_eq!(msg["type"], "tentative");
+        }
+    }
+
+    // 8000, 16000, 24000: the third decode agrees on "hello", whose token
+    // ends at 0.4 s (6400 samples). The next call must see the grown buffer
+    // minus those samples, not the full 32000.
+    let seen = seen.lock().unwrap().clone();
+    assert_eq!(seen, vec![8000, 16000, 24000, 25600]);
+}
+
 /// A truncated/repeating decode keeps a partial transcript; the fallback
 /// stream delivers it as the final text instead of closing empty.
 #[tokio::test]
@@ -402,7 +472,7 @@ async fn incomplete_transcript_is_delivered_as_final() {
         |_pcm, _options, _cancel| {
             Err(EngineError::Incomplete {
                 message: "truncated".to_string(),
-                partial: Some(Transcript::text_only("partial text")),
+                partial: Some(Box::new(Transcript::text_only("partial text"))),
             })
         },
     );

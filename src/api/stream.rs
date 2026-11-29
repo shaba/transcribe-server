@@ -25,8 +25,9 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::api::{exec, join_parts};
+use crate::audio::TARGET_SR;
 use crate::chunk::{first_cut, window_samples};
-use crate::engine::{EngineError, StreamUpdate, SttStream, Task, TranscribeOptions};
+use crate::engine::{EngineError, StreamUpdate, SttStream, Task, TranscribeOptions, Transcript};
 use crate::server::AppState;
 
 #[derive(Deserialize)]
@@ -314,7 +315,7 @@ impl ChunkedStream {
             let state = self.state.clone();
             let options = Arc::clone(&self.options);
             let text = match transcribe(&state, Arc::clone(&self.buffer), 0..cut, &options).await {
-                Ok(text) => text,
+                Ok(transcript) => transcript.text,
                 Err(end) => return Err(end),
             };
             // Drain only after the decode returned, so its snapshot is gone
@@ -338,13 +339,14 @@ impl ChunkedStream {
             let state = self.state.clone();
             let options = Arc::clone(&self.options);
             let tail_len = self.buffer.len();
-            let text =
+            let transcript =
                 match transcribe(&state, Arc::clone(&self.buffer), 0..tail_len, &options).await {
-                    Ok(text) => text,
+                    Ok(transcript) => transcript,
                     Err(end) => return Err(end),
                 };
+            let text = &transcript.text;
             self.last_preview = self.buffer.len();
-            let candidate = word_boundary(common_prefix(&self.last_hypothesis, &text)).to_string();
+            let candidate = word_boundary(common_prefix(&self.last_hypothesis, text)).to_string();
             let stable_before = self.stable_prefix.clone();
             if candidate.starts_with(&self.stable_prefix)
                 && candidate.len() > self.stable_prefix.len()
@@ -367,14 +369,50 @@ impl ChunkedStream {
                 self.pending_prefix.clear();
                 self.agreement = 0;
             }
-            if !text.is_empty() {
+            // An agreed prefix is placed in the audio and its samples are
+            // dropped for real, so the next tail decode starts after it. The
+            // transcript's timed rows must reproduce its text exactly; when
+            // they cannot (a different subword scheme, post-processing) the
+            // prefix stays display-only and the audio is kept, because
+            // dropping the wrong samples would lose speech.
+            let mut committed_now = None;
+            if !self.stable_prefix.is_empty()
+                && let Some(end) = prefix_end_sec(&transcript, &self.stable_prefix)
+            {
+                let samples = ((end * TARGET_SR as f32) as usize).min(self.buffer.len());
+                // A word-boundary prefix is a strict prefix of the
+                // hypothesis, so its audio cannot be the whole buffer. A
+                // boundary at the very end means the row times are too coarse
+                // to place this text; keep the audio rather than draining a
+                // tail that still carries speech.
+                if samples > 0 && samples < self.buffer.len() {
+                    committed_now = Some(std::mem::take(&mut self.stable_prefix));
+                    self.pending_prefix.clear();
+                    self.agreement = 0;
+                    self.last_hypothesis.clear();
+                    Arc::make_mut(&mut self.buffer).drain(..samples);
+                    self.last_preview = self.buffer.len();
+                }
+            }
+            if !text.is_empty() && committed_now.is_none() {
                 self.last_hypothesis = text.clone();
             }
+            if let Some(prefix) = &committed_now {
+                self.committed.push(prefix.clone());
+                // The trimmed prefix is a committed chunk of its own, so it
+                // travels through partial.text: a client that only appends
+                // partial.text must not lose it, and this is also its commit
+                // notification.
+                let display = committed_text(&self.committed);
+                if !send_event(socket, "partial", prefix, &display, "").await {
+                    return Err(SessionEnd::Disconnected);
+                }
+            }
             let display = display_with_stable(&self.committed, &self.stable_prefix);
-            let volatile = text
-                .strip_prefix(&self.stable_prefix)
-                .unwrap_or(&text)
-                .to_string();
+            // The volatile tail is what the hypothesis says after the text
+            // already shown or committed at its front.
+            let shown = committed_now.as_deref().unwrap_or(&self.stable_prefix);
+            let volatile = text.strip_prefix(shown).unwrap_or(text).to_string();
             if (self.stable_prefix != stable_before || !volatile.trim().is_empty())
                 && !send_event(socket, "tentative", &volatile, &display, &volatile).await
             {
@@ -391,7 +429,7 @@ impl ChunkedStream {
             let state = self.state.clone();
             let options = Arc::clone(&self.options);
             match transcribe(&state, remainder, 0..len, &options).await {
-                Ok(text) => self.committed.push(text),
+                Ok(transcript) => self.committed.push(transcript.text),
                 Err(end) => return end,
             }
         }
@@ -495,6 +533,50 @@ fn word_boundary(prefix: &str) -> &str {
     }
 }
 
+/// End of the audio `prefix` covers, in seconds, when the finest timed rows
+/// rebuild the transcript text exactly.
+///
+/// The crate's token rows hold sub-word pieces with a family-specific space
+/// marker (`U+2581` for SentencePiece, `U+0120` for GPT2) and the decoder
+/// strips one leading space. Rebuild the text the same way and require an
+/// exact match with `transcript.text`: a family whose rows do not detokenize
+/// byte-for-byte is left un-mapped, because dropping the wrong samples would
+/// lose speech. The prefix must also end on a row boundary, which a
+/// whitespace-trimmed word prefix does.
+fn prefix_end_sec(transcript: &Transcript, prefix: &str) -> Option<f32> {
+    let rows = if !transcript.tokens.is_empty() {
+        &transcript.tokens
+    } else if !transcript.words.is_empty() {
+        &transcript.words
+    } else {
+        &transcript.segments
+    };
+    let mut rebuilt = String::new();
+    let mut ends: Vec<(usize, f32)> = Vec::with_capacity(rows.len());
+    let mut first = true;
+    for row in rows {
+        for ch in row.text.chars() {
+            let mapped = match ch {
+                '\u{2581}' | '\u{0120}' => ' ',
+                other => other,
+            };
+            if first {
+                first = false;
+                if mapped == ' ' {
+                    continue;
+                }
+            }
+            rebuilt.push(mapped);
+        }
+        ends.push((rebuilt.len(), row.end));
+    }
+    if rebuilt != transcript.text {
+        return None;
+    }
+    ends.iter()
+        .find_map(|(len, end)| (*len == prefix.len()).then_some(*end))
+}
+
 /// Committed chunk text plus the stable prefix of the uncommitted tail.
 fn display_with_stable(parts: &[String], stable: &str) -> String {
     let committed = committed_text(parts);
@@ -577,11 +659,67 @@ async fn transcribe(
     pcm: Arc<Vec<f32>>,
     range: Range<usize>,
     options: &Arc<TranscribeOptions>,
-) -> Result<String, SessionEnd> {
-    // The WS protocol carries text only; the transcript's timestamp rows,
-    // which are relative to this range, are dropped here.
+) -> Result<Transcript, SessionEnd> {
     exec::transcribe_range(state, pcm, range, Arc::clone(options), true)
         .await
-        .map(|transcript| transcript.text)
         .map_err(|e| SessionEnd::Error(e.message))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::TimedSpan;
+
+    fn span(start: f32, end: f32, text: &str) -> TimedSpan {
+        TimedSpan {
+            start,
+            end,
+            text: text.to_string(),
+        }
+    }
+
+    #[test]
+    fn prefix_end_follows_token_rows_that_reproduce_the_text() {
+        let transcript = Transcript {
+            text: "hello world".to_string(),
+            tokens: vec![
+                span(0.0, 0.4, "\u{2581}hello"),
+                span(0.4, 0.8, "\u{2581}world"),
+            ],
+            ..Transcript::default()
+        };
+        assert_eq!(prefix_end_sec(&transcript, "hello"), Some(0.4));
+        assert_eq!(prefix_end_sec(&transcript, "hello world"), Some(0.8));
+        // A prefix ending inside a row is not placed: the rest of that row's
+        // audio covers text that is not committed yet.
+        assert_eq!(prefix_end_sec(&transcript, "hel"), None);
+    }
+
+    #[test]
+    fn prefix_end_is_skipped_when_rows_do_not_rebuild_the_text() {
+        // Post-processed text no longer matches the raw token detokenization.
+        let transcript = Transcript {
+            text: "Hello, world.".to_string(),
+            tokens: vec![
+                span(0.0, 0.4, "\u{2581}hello"),
+                span(0.4, 0.8, "\u{2581}world"),
+            ],
+            ..Transcript::default()
+        };
+        assert_eq!(prefix_end_sec(&transcript, "Hello,"), None);
+    }
+
+    #[test]
+    fn prefix_end_falls_back_to_word_rows() {
+        let transcript = Transcript {
+            text: "one two three".to_string(),
+            words: vec![
+                span(0.0, 0.5, "one"),
+                span(0.5, 1.0, " two"),
+                span(1.0, 1.5, " three"),
+            ],
+            ..Transcript::default()
+        };
+        assert_eq!(prefix_end_sec(&transcript, "one two"), Some(1.0));
+    }
 }

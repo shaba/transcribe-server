@@ -64,6 +64,7 @@ impl SttEngine for FakeEngine {
                 text: text.clone(),
             }],
             words,
+            tokens: Vec::new(),
             language: options.language.clone(),
             text,
         })

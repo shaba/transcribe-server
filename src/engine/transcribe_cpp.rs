@@ -241,10 +241,11 @@ impl TranscribeCppEngine {
 /// Map a crate transcript onto the engine-level one: milliseconds relative to
 /// the audio handed to `run` become seconds relative to the same audio.
 ///
-/// Only the segment and word rows are carried over. The crate also exposes
-/// token rows (id, per-token confidence `p`, times, owning segment/word), but
-/// the OpenAI verbose_json shape this feeds has nowhere to put them, and `p`
-/// is NaN for families that produce no confidence.
+/// Only the segment, word and token rows are carried over. Token rows keep
+/// their sub-word text because the streaming fallback places an agreed text
+/// prefix in the audio with them; the rest of the HTTP layer ignores them.
+/// The crate's per-token confidence `p` is dropped: it is NaN for families
+/// that produce none and verbose_json has nowhere to put it.
 fn convert(transcript: transcribe_cpp::Transcript) -> Transcript {
     fn spans(rows: impl IntoIterator<Item = (i64, i64, String)>) -> Vec<TimedSpan> {
         rows.into_iter()
@@ -269,6 +270,12 @@ fn convert(transcript: transcribe_cpp::Transcript) -> Transcript {
                 .words
                 .into_iter()
                 .map(|w| (w.t0_ms, w.t1_ms, w.text)),
+        ),
+        tokens: spans(
+            transcript
+                .tokens
+                .into_iter()
+                .map(|t| (t.t0_ms, t.t1_ms, t.text)),
         ),
     }
 }
@@ -330,7 +337,7 @@ fn map_cpp_error(alias: &str, error: transcribe_cpp::Error) -> EngineError {
         // can deliver that text as a final snapshot.
         error @ (transcribe_cpp::Error::OutputTruncated { .. }
         | transcribe_cpp::Error::OutputRepetition { .. }) => {
-            let partial = error.partial().cloned().map(convert);
+            let partial = error.partial().cloned().map(convert).map(Box::new);
             EngineError::Incomplete {
                 message: format!("model '{alias}': {error}"),
                 partial,
@@ -740,6 +747,20 @@ mod tests {
                     ..Default::default()
                 },
             ],
+            tokens: vec![
+                transcribe_cpp::Token {
+                    t0_ms: 40,
+                    t1_ms: 200,
+                    text: "\u{2581}hello".to_string(),
+                    ..Default::default()
+                },
+                transcribe_cpp::Token {
+                    t0_ms: 200,
+                    t1_ms: 440,
+                    text: "\u{2581}world".to_string(),
+                    ..Default::default()
+                },
+            ],
             ..Default::default()
         };
         let result = convert(crate_transcript);
@@ -758,6 +779,16 @@ mod tests {
             words,
             [(0.04, 0.52, "hello"), (0.56, 1.24, "world")],
             "word rows must keep order and text"
+        );
+        let tokens: Vec<(f32, f32, &str)> = result
+            .tokens
+            .iter()
+            .map(|t| (t.start, t.end, t.text.as_str()))
+            .collect();
+        assert_eq!(
+            tokens,
+            [(0.04, 0.2, "\u{2581}hello"), (0.2, 0.44, "\u{2581}world")],
+            "token rows must keep their sub-word text"
         );
     }
 

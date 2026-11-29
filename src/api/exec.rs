@@ -58,7 +58,7 @@ pub(crate) async fn transcribe_range(
     let mut transcript = match result {
         Ok(transcript) => transcript,
         Err(EngineError::Incomplete { message, partial }) if allow_partial => {
-            let Some(mut partial) = partial else {
+            let Some(partial) = partial else {
                 return Err(engine_error(EngineError::Incomplete {
                     message,
                     partial: None,
@@ -69,7 +69,7 @@ pub(crate) async fn transcribe_range(
                 chars = partial.text.chars().count(),
                 "delivering the incomplete transcript as final"
             );
-            std::mem::take(&mut partial)
+            *partial
         }
         Err(error) => return Err(engine_error(error)),
     };

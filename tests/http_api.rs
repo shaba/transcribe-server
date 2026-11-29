@@ -344,7 +344,7 @@ async fn incomplete_transcript_is_a_500_without_text() {
         |_pcm, _options, _cancel| {
             Err(EngineError::Incomplete {
                 message: "truncated".to_string(),
-                partial: Some(Transcript::text_only("partial text")),
+                partial: Some(Box::new(Transcript::text_only("partial text"))),
             })
         },
     );

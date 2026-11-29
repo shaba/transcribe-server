@@ -126,6 +126,7 @@ mod tests {
                     language: Some("ru".to_string()),
                     segments: vec![span(0.0, 2.0, "one two")],
                     words: vec![span(0.0, 1.0, "one"), span(1.0, 2.0, "two")],
+                    tokens: Vec::new(),
                 },
             },
             Chunk {
@@ -135,6 +136,7 @@ mod tests {
                     language: Some("ru".to_string()),
                     segments: vec![span(2.0, 3.5, "three")],
                     words: vec![span(2.0, 3.5, "three")],
+                    tokens: Vec::new(),
                 },
             },
         ]

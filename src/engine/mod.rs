@@ -41,11 +41,12 @@ pub enum EngineError {
     #[error("engine busy: {0}")]
     Busy(String),
     /// The decode stopped before end-of-stream or began repeating, but the
-    /// library kept the transcript it produced so far.
+    /// library kept the transcript it produced so far. Boxed to keep the
+    /// error small: it travels in a `Result` on every engine call.
     #[error("transcription incomplete: {message}")]
     Incomplete {
         message: String,
-        partial: Option<Transcript>,
+        partial: Option<Box<Transcript>>,
     },
     /// The caller went away and the run was aborted on purpose. Not a
     /// failure: nobody is left to read the answer.
@@ -95,6 +96,10 @@ pub struct Transcript {
     pub language: Option<String>,
     pub segments: Vec<TimedSpan>,
     pub words: Vec<TimedSpan>,
+    /// Sub-word rows (token timestamps), when the family emits them. The
+    /// streaming fallback uses them to place an agreed text prefix in the
+    /// audio; they are never rendered.
+    pub tokens: Vec<TimedSpan>,
 }
 
 impl Transcript {
@@ -111,7 +116,12 @@ impl Transcript {
     /// start, so the offset of the chunk inside the recording has to be added
     /// back or every chunk restarts at zero.
     pub fn shift(&mut self, offset: f32) {
-        for span in self.segments.iter_mut().chain(self.words.iter_mut()) {
+        for span in self
+            .segments
+            .iter_mut()
+            .chain(self.words.iter_mut())
+            .chain(self.tokens.iter_mut())
+        {
             span.start += offset;
             span.end += offset;
         }
@@ -281,6 +291,7 @@ mod tests {
         assert!(t.language.is_none());
         assert!(t.segments.is_empty());
         assert!(t.words.is_empty());
+        assert!(t.tokens.is_empty());
     }
 
     #[test]
@@ -290,10 +301,12 @@ mod tests {
             language: Some("ru".to_string()),
             segments: vec![span(0.0, 2.0, "a b")],
             words: vec![span(0.0, 1.0, "a"), span(1.5, 2.0, "b")],
+            tokens: vec![span(0.0, 1.0, "a"), span(1.0, 2.0, "b")],
         };
         t.shift(10.5);
         assert_eq!(t.segments, vec![span(10.5, 12.5, "a b")]);
         assert_eq!(t.words, vec![span(10.5, 11.5, "a"), span(12.0, 12.5, "b")]);
+        assert_eq!(t.tokens, vec![span(10.5, 11.5, "a"), span(11.5, 12.5, "b")]);
         // Text and language are untouched.
         assert_eq!(t.text, "a b");
         assert_eq!(t.language.as_deref(), Some("ru"));
@@ -306,6 +319,7 @@ mod tests {
             language: None,
             segments: vec![span(1.0, 2.0, "x")],
             words: vec![span(1.0, 2.0, "x")],
+            tokens: vec![span(1.0, 2.0, "x")],
         };
         let before = t.clone();
         t.shift(0.0);
@@ -318,5 +332,6 @@ mod tests {
         t.shift(3.0);
         assert!(t.segments.is_empty());
         assert!(t.words.is_empty());
+        assert!(t.tokens.is_empty());
     }
 }

@@ -549,6 +549,13 @@ window, so the cost per hop stays constant. A client that wants a flicker-free
 display renders `committed + tentative` and ignores `tentative` frames if it
 only knows the old protocol.
 
+A word prefix that two consecutive tail hypotheses agree on is committed
+before the window fills. When the model's timestamps place that prefix in the
+audio, its samples are dropped and the prefix is sent as a `partial` frame
+(just like a window chunk) so `partial.text` and `committed` both advance and
+the next tail decode starts after it. Models that cannot place the prefix keep
+it display-only in `committed` and keep the audio buffered.
+
 On `stop`, the remainder is committed and `final.text` is `committed +` that
 remainder, joined with a single space (empty chunk transcripts are skipped).
 
