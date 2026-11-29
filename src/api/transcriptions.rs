@@ -255,7 +255,7 @@ async fn transcribe_chunks(
     for range in ranges {
         let span = samples_to_sec(range.start)..samples_to_sec(range.end);
         let transcript =
-            transcribe_range(state, Arc::clone(&pcm), range, Arc::clone(&options)).await?;
+            transcribe_range(state, Arc::clone(&pcm), range, Arc::clone(&options), false).await?;
         chunks.push(Chunk { span, transcript });
     }
     Ok(chunks)

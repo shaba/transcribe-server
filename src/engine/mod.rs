@@ -18,6 +18,8 @@ pub struct StreamUpdate {
     pub tentative: String,
     pub committed_changed: bool,
     pub tentative_changed: bool,
+    /// The stream ended: this update is the last text snapshot.
+    pub is_final: bool,
 }
 
 /// A live streaming decode. Methods block; the WebSocket layer runs them on a
@@ -38,6 +40,13 @@ pub enum EngineError {
     /// Transient overload, not a server fault.
     #[error("engine busy: {0}")]
     Busy(String),
+    /// The decode stopped before end-of-stream or began repeating, but the
+    /// library kept the transcript it produced so far.
+    #[error("transcription incomplete: {message}")]
+    Incomplete {
+        message: String,
+        partial: Option<Transcript>,
+    },
     /// The caller went away and the run was aborted on purpose. Not a
     /// failure: nobody is left to read the answer.
     #[error("transcription cancelled")]

@@ -29,6 +29,7 @@ pub(crate) async fn transcribe_range(
     pcm: Arc<Vec<f32>>,
     range: Range<usize>,
     options: Arc<TranscribeOptions>,
+    allow_partial: bool,
 ) -> Result<Transcript, ApiError> {
     let offset = samples_to_sec(range.start);
     // Owned, and moved into the blocking task below: a permit tied to this
@@ -47,14 +48,31 @@ pub(crate) async fn transcribe_range(
     // The guard turns dropping this future into a cancel the engine can act on.
     let cancel = CancelFlag::new();
     let guard = CancelOnDrop::new(cancel.clone());
-    let mut transcript = tokio::task::spawn_blocking(move || {
+    let result = tokio::task::spawn_blocking(move || {
         let result = engine.transcribe(&pcm[range], &options, &cancel);
         drop(permit);
         result
     })
     .await
-    .map_err(|e| ApiError::internal(format!("transcription task failed: {e}")))?
-    .map_err(engine_error)?;
+    .map_err(|e| ApiError::internal(format!("transcription task failed: {e}")))?;
+    let mut transcript = match result {
+        Ok(transcript) => transcript,
+        Err(EngineError::Incomplete { message, partial }) if allow_partial => {
+            let Some(mut partial) = partial else {
+                return Err(engine_error(EngineError::Incomplete {
+                    message,
+                    partial: None,
+                }));
+            };
+            tracing::warn!(
+                %message,
+                chars = partial.text.chars().count(),
+                "delivering the incomplete transcript as final"
+            );
+            std::mem::take(&mut partial)
+        }
+        Err(error) => return Err(engine_error(error)),
+    };
     guard.disarm();
     transcript.shift(offset);
     Ok(transcript)
@@ -68,6 +86,14 @@ fn engine_error(err: EngineError) -> ApiError {
         // the world uses for it.
         EngineError::Cancelled => ApiError::cancelled(),
         EngineError::Busy(_) => ApiError::busy(),
+        EngineError::Incomplete { message, partial } => {
+            tracing::warn!(
+                %message,
+                partial_chars = partial.as_ref().map_or(0, |t| t.text.chars().count()),
+                "incomplete transcription"
+            );
+            ApiError::internal("transcription incomplete")
+        }
         // Native errors can carry model paths and library text; keep the detail
         // in the log and give the client a stable message.
         EngineError::Failed(detail) => {

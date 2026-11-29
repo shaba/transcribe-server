@@ -163,6 +163,14 @@ async fn next_command(socket: &mut WebSocket) -> Result<Incoming, SessionEnd> {
     }
 }
 
+fn final_text(update: &StreamUpdate) -> String {
+    if update.full.trim().is_empty() {
+        update.committed.clone()
+    } else {
+        update.full.clone()
+    }
+}
+
 async fn send_event(
     socket: &mut WebSocket,
     kind: &str,
@@ -222,6 +230,13 @@ async fn run_native_stream(socket: &mut WebSocket, stream: Box<dyn SttStream>) -
                 {
                     return SessionEnd::Disconnected;
                 }
+                if update.is_final {
+                    let final_text = final_text(&update);
+                    if !send_event(socket, "final", &final_text, &final_text, "").await {
+                        return SessionEnd::Disconnected;
+                    }
+                    return SessionEnd::Completed;
+                }
             }
             Ok(Incoming::Stop) => break,
             Err(end) => return end,
@@ -231,11 +246,7 @@ async fn run_native_stream(socket: &mut WebSocket, stream: Box<dyn SttStream>) -
         Ok(update) => update,
         Err(end) => return end,
     };
-    let final_text = if update.full.trim().is_empty() {
-        update.committed
-    } else {
-        update.full
-    };
+    let final_text = final_text(&update);
     if !send_event(socket, "final", &final_text, &final_text, "").await {
         return SessionEnd::Disconnected;
     }
@@ -428,7 +439,7 @@ async fn transcribe(
     let len = chunk.len();
     // The WS protocol carries text only; the transcript's timestamp rows,
     // which are relative to this drained chunk, are dropped here.
-    exec::transcribe_range(state, Arc::new(chunk), 0..len, Arc::clone(options))
+    exec::transcribe_range(state, Arc::new(chunk), 0..len, Arc::clone(options), true)
         .await
         .map(|transcript| transcript.text)
         .map_err(|e| SessionEnd::Error(e.message))

@@ -325,10 +325,17 @@ fn map_cpp_error(alias: &str, error: transcribe_cpp::Error) -> EngineError {
         transcribe_cpp::Error::Aborted { .. } => EngineError::Cancelled,
         transcribe_cpp::Error::Busy(message) => EngineError::Busy(message),
         transcribe_cpp::Error::UnsupportedRole(message) => EngineError::Unsupported(message),
-        // Truncated and repetition-stopped decodes carry a partial
-        // transcript, but the OpenAI response has no field for "incomplete
-        // but readable", so they surface as failures with the library's
-        // own wording rather than as silently short text.
+        // Truncated and repetition-stopped decodes carry the partial they
+        // produced; the HTTP layer keeps the hard error, the streaming layer
+        // can deliver that text as a final snapshot.
+        error @ (transcribe_cpp::Error::OutputTruncated { .. }
+        | transcribe_cpp::Error::OutputRepetition { .. }) => {
+            let partial = error.partial().cloned().map(convert);
+            EngineError::Incomplete {
+                message: format!("model '{alias}': {error}"),
+                partial,
+            }
+        }
         other => EngineError::Failed(format!("model '{alias}': {other}")),
     }
 }
@@ -501,6 +508,7 @@ impl Drop for NativeCppStream {
 fn stream_update(
     text: transcribe_cpp::StreamText,
     update: &transcribe_cpp::StreamUpdate,
+    is_final: bool,
 ) -> StreamUpdate {
     StreamUpdate {
         full: text.full,
@@ -508,6 +516,23 @@ fn stream_update(
         tentative: text.tentative,
         committed_changed: update.committed_changed,
         tentative_changed: update.tentative_changed,
+        is_final,
+    }
+}
+
+/// The partial a truncated/repeating decode kept, mapped into our transcript.
+fn incomplete_transcript(error: &transcribe_cpp::Error) -> Option<Transcript> {
+    error.partial().cloned().map(convert)
+}
+
+fn incomplete_stream_update(transcript: Transcript) -> StreamUpdate {
+    StreamUpdate {
+        full: transcript.text.clone(),
+        committed: transcript.text,
+        tentative: String::new(),
+        committed_changed: true,
+        tentative_changed: false,
+        is_final: true,
     }
 }
 
@@ -548,20 +573,27 @@ fn spawn_native_stream(
                     StreamCommand::Feed(pcm) => match stream.feed(&pcm) {
                         Ok(update) => {
                             let text = stream.text();
-                            if event_tx.send(Ok(stream_update(text, &update))).is_err() {
+                            if event_tx
+                                .send(Ok(stream_update(text, &update, false)))
+                                .is_err()
+                            {
                                 break;
                             }
                         }
-                        Err(e) => {
-                            let _ = event_tx.send(Err(map_cpp_error(&alias, e)));
-                            break;
-                        }
+                        Err(e) => match incomplete_transcript(&e) {
+                            Some(transcript) => {
+                                let _ = event_tx.send(Ok(incomplete_stream_update(transcript)));
+                            }
+                            None => {
+                                let _ = event_tx.send(Err(map_cpp_error(&alias, e)));
+                            }
+                        },
                     },
                     StreamCommand::Finalize => {
                         match stream.finalize() {
                             Ok(update) => {
                                 let text = stream.text();
-                                let _ = event_tx.send(Ok(stream_update(text, &update)));
+                                let _ = event_tx.send(Ok(stream_update(text, &update, false)));
                             }
                             Err(e) => {
                                 let _ = event_tx.send(Err(map_cpp_error(&alias, e)));

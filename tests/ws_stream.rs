@@ -5,7 +5,7 @@ mod common;
 
 use std::sync::Arc;
 
-use common::{auth_keys, cfg, sine_frame, spawn_app_with_cfg, spawn_fake_app};
+use common::{auth_keys, cfg, sine_frame, spawn_app, spawn_app_with_cfg, spawn_fake_app};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::json;
 use tokio_tungstenite::tungstenite::Message;
@@ -178,6 +178,7 @@ impl SttStream for NativeFakeStream {
             tentative: text.clone(),
             committed_changed: false,
             tentative_changed: true,
+            is_final: false,
         })
     }
 
@@ -189,6 +190,7 @@ impl SttStream for NativeFakeStream {
             tentative: String::new(),
             committed_changed: true,
             tentative_changed: true,
+            is_final: true,
         })
     }
 }
@@ -282,6 +284,35 @@ async fn tentative_then_commit_without_duplicating_text() {
     assert_eq!(final_msg["type"], "final");
     assert_eq!(final_msg["text"], "fake:default:16000");
     assert_eq!(final_msg["committed"], "fake:default:16000");
+    assert_server_closed(&mut ws).await;
+}
+
+/// A truncated/repeating decode keeps a partial transcript; the fallback
+/// stream delivers it as the final text instead of closing empty.
+#[tokio::test]
+async fn incomplete_transcript_is_delivered_as_final() {
+    let engine = common::stub_engine(
+        vec![common::model("m")],
+        "stub",
+        |_pcm, _options, _cancel| {
+            Err(EngineError::Incomplete {
+                message: "truncated".to_string(),
+                partial: Some(Transcript::text_only("partial text")),
+            })
+        },
+    );
+    let base = spawn_app(engine, auth_keys(&[])).await;
+    let mut ws = connect_ws(&base, None).await;
+
+    send_json(&mut ws, json!({"type": "start"})).await;
+    ws.send(Message::Binary(sine_frame(8000).into()))
+        .await
+        .expect("send binary");
+    send_json(&mut ws, json!({"type": "stop"})).await;
+
+    let final_msg = recv_json(&mut ws).await;
+    assert_eq!(final_msg["type"], "final");
+    assert_eq!(final_msg["text"], "partial text");
     assert_server_closed(&mut ws).await;
 }
 

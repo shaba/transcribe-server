@@ -334,6 +334,28 @@ async fn transcriptions_without_file_is_400() {
 // The lazy build without a plugin answers 500 (Unavailable), not 400, so this
 // contract test runs only for builds that can actually decode the upload.
 #[cfg(any(feature = "audio-ffmpeg", not(feature = "lazy-ffmpeg")))]
+/// A truncated/repeating decode is still an error over HTTP, even though the
+/// streaming layer may deliver its partial text.
+#[tokio::test]
+async fn incomplete_transcript_is_a_500_without_text() {
+    let engine = common::stub_engine(
+        vec![common::model("m")],
+        "stub",
+        |_pcm, _options, _cancel| {
+            Err(EngineError::Incomplete {
+                message: "truncated".to_string(),
+                partial: Some(Transcript::text_only("partial text")),
+            })
+        },
+    );
+    let base = spawn_app(engine, auth_keys(&[])).await;
+    let form = transcription_form(wav_16k_mono(0.1), "a.wav");
+    let resp = post_transcription(&base, form, None).await;
+    assert_eq!(resp.status(), 500);
+    let json = json_body(resp).await;
+    assert_eq!(json["error"]["message"], "transcription incomplete");
+}
+
 #[tokio::test]
 async fn transcriptions_garbage_file_is_400() {
     let base = spawn_fake_app(auth_keys(&[])).await;
