@@ -15,6 +15,10 @@ use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
 
 const KEY: &str = "test-idle-worker";
 const WAIT: Duration = Duration::from_secs(10);
+/// The workers under test use `--idle-timeout 1`; the reaper polls once a
+/// second, so this is one tick plus slack. Unlike a positive wait there is no
+/// event to poll for: the assertion is that the process is still alive.
+const PAST_IDLE: Duration = Duration::from_millis(2200);
 
 #[cfg(target_os = "linux")]
 fn assert_no_child(parent: u32) {
@@ -95,7 +99,7 @@ async fn direct_worker(args: &[&str]) -> (tokio::process::Child, String) {
 async fn unloaded_override_keeps_direct_worker_until_loaded_then_exits() {
     let (mut worker, base) = direct_worker(&["--idle-timeout-unloaded", "0"]).await;
     let client = Client::builder().no_proxy().timeout(WAIT).build().unwrap();
-    sleep(Duration::from_millis(2200)).await;
+    sleep(PAST_IDLE).await;
     assert!(worker.try_wait().unwrap().is_none());
     #[cfg(target_os = "linux")]
     assert_no_child(worker.id().unwrap());
@@ -126,7 +130,7 @@ async fn loaded_override_keeps_loaded_worker_past_default_timeout() {
         .unwrap()
         .error_for_status()
         .unwrap();
-    sleep(Duration::from_millis(2200)).await;
+    sleep(PAST_IDLE).await;
     assert!(worker.try_wait().unwrap().is_none());
     worker.kill().await.unwrap();
 }
@@ -237,7 +241,7 @@ async fn worker_wakes_serves_requests_and_unloads() {
         .await
         .unwrap();
     // The reaper polls once per second, so two ticks would have unloaded it.
-    sleep(Duration::from_millis(2200)).await;
+    sleep(PAST_IDLE).await;
     ws.send(Message::Binary(vec![0; 32_000].into()))
         .await
         .unwrap();
