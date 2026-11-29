@@ -19,9 +19,10 @@ const SEARCH_BACK_FRACTION: f32 = 0.4;
 const FRAME_MS: usize = 30;
 
 /// Frame length in samples; at least one sample so the scan always advances.
-fn frame_len() -> usize {
-    (TARGET_SR * FRAME_MS / 1000).max(1)
-}
+const FRAME_LEN: usize = {
+    let samples = TARGET_SR * FRAME_MS / 1000;
+    if samples == 0 { 1 } else { samples }
+};
 
 /// Window length in samples, clamped the way the chunker clamps it: a
 /// `max_sec` shorter than one frame is raised to one frame, so every range is
@@ -30,7 +31,7 @@ fn frame_len() -> usize {
 /// Exposed so a caller buffering audio for the chunker sizes its buffer from
 /// the same number, rather than re-deriving it and drifting.
 pub fn window_samples(max_sec: f32) -> usize {
-    ((max_sec * TARGET_SR as f32) as usize).max(frame_len())
+    ((max_sec * TARGET_SR as f32) as usize).max(FRAME_LEN)
 }
 
 /// End of the first range [`chunk_ranges`] would produce for `pcm`, i.e. where
@@ -46,7 +47,7 @@ pub fn first_cut(pcm: &[f32], max_sec: f32, vad_threshold: f32) -> usize {
     if pcm.len() <= max_samples {
         return pcm.len();
     }
-    let frame_len = frame_len();
+    let frame_len = FRAME_LEN;
     // Scaled to the window, not fixed: a model whose own limit is shorter than
     // SEARCH_BACK_SEC would otherwise have its whole window searched, making
     // the quietest frame anywhere in it the cut -- which turns a window that

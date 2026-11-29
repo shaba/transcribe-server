@@ -25,6 +25,9 @@ use crate::config::toggle;
 use crate::engine::{ModelInfo, Task, TranscribeOptions};
 use crate::server::AppState;
 
+/// How long an upload may wait for a decode permit before 503.
+const DECODE_QUEUE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 enum ResponseFormat {
     Json,
     VerboseJson,
@@ -137,7 +140,7 @@ async fn handle(
     // runtime threads. The permit bounds concurrent tempfiles and buffered
     // decoded audio; the engine permit is taken only after this.
     let decode_permit = tokio::time::timeout(
-        std::time::Duration::from_secs(30),
+        DECODE_QUEUE_TIMEOUT,
         state.decode_sem.clone().acquire_owned(),
     )
     .await
