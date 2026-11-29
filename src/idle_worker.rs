@@ -12,7 +12,7 @@ use axum::handler::Handler;
 use axum::http::{HeaderValue, Method, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use axum::{Json, Router, middleware};
+use axum::{Json, Router};
 use serde_json::{Value, json};
 use tokio::sync::watch;
 use transcribe_server::api::{
@@ -21,7 +21,6 @@ use transcribe_server::api::{
     stream::stream_with_guard,
     transcriptions,
 };
-use transcribe_server::auth::require_api_key;
 use transcribe_server::config::{Config, WorkerMode};
 use transcribe_server::engine::{SttEngine, fake::FakeEngine};
 use transcribe_server::server::{AppState, common_layers};
@@ -384,12 +383,13 @@ async fn serve(cfg: Config, aliases: Vec<String>, listener: TcpListener) -> io::
             retiring: false,
         }),
     });
-    let v1 = Router::new()
-        .route("/v1/models", get(models))
-        .route("/v1/audio/transcriptions", post(infer_transcribe))
-        .route("/v1/audio/translations", post(infer_translate))
-        .route("/v1/audio/stream", get(stream))
-        .layer(middleware::from_fn_with_state(keys, require_api_key));
+    let v1 = transcribe_server::api::v1_routes(
+        get(models),
+        post(infer_transcribe),
+        post(infer_translate),
+        get(stream),
+        keys,
+    );
     let router = common_layers(
         Router::new().route("/health", get(health)).merge(v1),
         &worker.cfg,

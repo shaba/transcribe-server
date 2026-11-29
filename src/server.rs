@@ -5,12 +5,11 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::extract::DefaultBodyLimit;
-use axum::middleware;
 use axum::routing::{get, post};
 use tower_http::timeout::RequestBodyDeadlineLayer;
 
 use crate::api::{health, models, stream, transcriptions};
-use crate::auth::{AuthKeys, require_api_key};
+use crate::auth::AuthKeys;
 use crate::config::Config;
 use crate::engine::{ModelInfo, SttEngine};
 
@@ -118,12 +117,13 @@ fn window_inside(limit: f64) -> f32 {
 
 /// Auth applies to /v1/* only; /health is open (llama.cpp style).
 pub fn build_router(state: AppState, keys: AuthKeys) -> Router {
-    let v1 = Router::new()
-        .route("/v1/models", get(models::list_models))
-        .route("/v1/audio/transcriptions", post(transcriptions::transcribe))
-        .route("/v1/audio/translations", post(transcriptions::translate))
-        .route("/v1/audio/stream", get(stream::stream))
-        .layer(middleware::from_fn_with_state(keys, require_api_key));
+    let v1 = crate::api::v1_routes(
+        get(models::list_models),
+        post(transcriptions::transcribe),
+        post(transcriptions::translate),
+        get(stream::stream),
+        keys,
+    );
     common_layers(
         Router::new()
             .route("/health", get(health::health))
