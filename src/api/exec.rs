@@ -62,9 +62,7 @@ pub(crate) async fn transcribe_range(
 
 fn engine_error(err: EngineError) -> ApiError {
     match err {
-        EngineError::UnknownModel(_) | EngineError::Unsupported(_) => {
-            ApiError::bad_request(err.to_string())
-        }
+        EngineError::Unsupported(_) => ApiError::bad_request(err.to_string()),
         // Only reachable when the caller is already gone, so this response is
         // built for the log and never delivered; 499 is the status the rest of
         // the world uses for it.

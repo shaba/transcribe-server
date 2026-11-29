@@ -193,7 +193,6 @@ impl SttStream for NativeFakeStream {
             tentative: text.clone(),
             committed_changed: false,
             tentative_changed: true,
-            is_final: false,
         })
     }
 
@@ -205,7 +204,6 @@ impl SttStream for NativeFakeStream {
             tentative: String::new(),
             committed_changed: true,
             tentative_changed: true,
-            is_final: true,
         })
     }
 }

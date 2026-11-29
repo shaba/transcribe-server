@@ -18,7 +18,6 @@ pub struct StreamUpdate {
     pub tentative: String,
     pub committed_changed: bool,
     pub tentative_changed: bool,
-    pub is_final: bool,
 }
 
 /// A live streaming decode. Methods block; the WebSocket layer runs them on a
@@ -30,8 +29,6 @@ pub trait SttStream: Send {
 
 #[derive(thiserror::Error, Debug)]
 pub enum EngineError {
-    #[error("unknown model: {0}")]
-    UnknownModel(String),
     /// The request asked the model for something it cannot do at all, as
     /// opposed to a knob it merely has no runtime switch for. Caller error,
     /// not a server fault.
@@ -195,9 +192,7 @@ impl ModelInfo {
             targets.join(", ")
         ))
     }
-}
 
-impl ModelInfo {
     /// The model's own spelling of `target`, when it lists one that names the
     /// same language. The library takes a short language code and decides what
     /// it accepts; handing it the caller's capitalization and spacing is

@@ -490,7 +490,6 @@ impl Drop for NativeCppStream {
 fn stream_update(
     text: transcribe_cpp::StreamText,
     update: &transcribe_cpp::StreamUpdate,
-    is_final: bool,
 ) -> StreamUpdate {
     StreamUpdate {
         full: text.full,
@@ -498,7 +497,6 @@ fn stream_update(
         tentative: text.tentative,
         committed_changed: update.committed_changed,
         tentative_changed: update.tentative_changed,
-        is_final,
     }
 }
 
@@ -539,10 +537,7 @@ fn spawn_native_stream(
                     StreamCommand::Feed(pcm) => match stream.feed(&pcm) {
                         Ok(update) => {
                             let text = stream.text();
-                            if event_tx
-                                .send(Ok(stream_update(text, &update, false)))
-                                .is_err()
-                            {
+                            if event_tx.send(Ok(stream_update(text, &update))).is_err() {
                                 break;
                             }
                         }
@@ -555,7 +550,7 @@ fn spawn_native_stream(
                         match stream.finalize() {
                             Ok(update) => {
                                 let text = stream.text();
-                                let _ = event_tx.send(Ok(stream_update(text, &update, true)));
+                                let _ = event_tx.send(Ok(stream_update(text, &update)));
                             }
                             Err(e) => {
                                 let _ = event_tx.send(Err(map_cpp_error(&alias, e)));
@@ -591,9 +586,6 @@ impl SttEngine for TranscribeCppEngine {
         cancel: &CancelFlag,
     ) -> Result<Transcript, EngineError> {
         let entry = self.resolve(request.model.as_deref());
-        // Probed per call rather than cached at load: the probe is a plain
-        // struct read behind the FFI, invisible next to the inference it
-        // guards.
         let options = cpp_run_options(entry, request)?;
         // A poisoned lock means a previous run panicked; the session itself
         // stays usable (the crate recovers its own locks the same way).
@@ -908,7 +900,6 @@ mod tests {
             }
         }
         let update = stream.finalize().expect("finalize");
-        assert!(update.is_final);
         let text = if update.full.trim().is_empty() {
             last
         } else {
