@@ -46,8 +46,12 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: apt-get update && apt-get install -y rustup
-      - run: rustup toolchain install 1.93.0 --profile minimal
-      - run: rustup run 1.93.0 cargo check -p transcribe-server --no-default-features
+      - name: Check with Rust 1.93
+        run: |
+          export RUSTUP_HOME=/root/.rustup CARGO_HOME=/root/.cargo
+          rustup toolchain install 1.93.0 --profile minimal
+          export PATH=/root/.rustup/toolchains/1.93.0-x86_64-unknown-linux-gnu/bin:$PATH
+          cargo check -p transcribe-server --no-default-features
 
   # Separate job: engine-transcribe builds the vendored C++ (cmake + g++),
   # which takes several minutes and shares nothing with the default-feature
