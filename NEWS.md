@@ -7,6 +7,30 @@ Written by hand: what matters in a release is usually the sentence a commit
 list cannot produce -- which library version this one now requires, which
 default changed under you. Commits carry the detail, this carries the point.
 
+## 0.0.7
+
+Internal refactoring; no user-facing behavior change.
+
+### Changed
+
+- The WebSocket handler has one receive/dispatch path and one frame
+  constructor for both the native and chunked streams.
+- Multipart handling is split into collection, validation, decode, chunking
+  and rendering stages.
+- The eager and on-demand routers share one body-limit/deadline/concurrency
+  layer stack.
+- Engine loading takes `LoadOptions` instead of five positional arguments;
+  device lookup and validation are separate.
+- The idle worker classifies its cached load attempt with `SlotState`, and
+  `?wakeup` is parsed by axum's query extractor.
+- One mutex-poison policy is used across the server.
+
+### Performance
+
+- The decoder reads uploads through `ffmpeg-next`'s in-memory `StreamIo`
+  instead of writing every request to a tempfile. The decoder no longer
+  depends on `tempfile` and a hard exit cannot leave an audio tempfile behind.
+
 ## 0.0.6
 
 Patch release on top of 0.0.5.
