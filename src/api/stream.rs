@@ -309,6 +309,10 @@ async fn run_chunked_stream(
     let mut committed: Vec<String> = Vec::new();
     // Samples already covered by the last tentative decode; reset on commit.
     let mut last_preview = 0usize;
+    let mut stable_prefix = String::new();
+    let mut pending_prefix = String::new();
+    let mut agreement = 0usize;
+    let mut last_hypothesis = String::new();
     loop {
         match next_command(socket).await {
             Ok(Incoming::Binary(bytes)) => {
@@ -327,6 +331,10 @@ async fn run_chunked_stream(
                         Err(end) => return end,
                     };
                     committed.push(text.clone());
+                    stable_prefix.clear();
+                    pending_prefix.clear();
+                    agreement = 0;
+                    last_hypothesis.clear();
                     let display = committed_text(&committed);
                     if !send_event(socket, "partial", &text, &display, "").await {
                         return SessionEnd::Disconnected;
@@ -342,9 +350,40 @@ async fn run_chunked_stream(
                         Err(end) => return end,
                     };
                     last_preview = buffer.len();
-                    if !text.trim().is_empty() {
-                        let display = committed_text(&committed);
-                        if !send_event(socket, "tentative", &text, &display, &text).await {
+                    let candidate =
+                        word_boundary(common_prefix(&last_hypothesis, &text)).to_string();
+                    let stable_before = stable_prefix.clone();
+                    if candidate.starts_with(&stable_prefix)
+                        && candidate.len() > stable_prefix.len()
+                    {
+                        if candidate == pending_prefix {
+                            agreement += 1;
+                        } else {
+                            pending_prefix = candidate;
+                            agreement = 1;
+                        }
+                        if agreement >= STABLE_AGREEMENT {
+                            stable_prefix = pending_prefix.clone();
+                            agreement = 0;
+                        }
+                    } else if !stable_prefix.is_empty() && !text.starts_with(&stable_prefix) {
+                        // The hypothesis diverged from what was shown as
+                        // stable. Commit is display-only, so drop it rather
+                        // than showing text the model no longer produces.
+                        stable_prefix.clear();
+                        pending_prefix.clear();
+                        agreement = 0;
+                    }
+                    if !text.is_empty() {
+                        last_hypothesis = text.clone();
+                    }
+                    let display = display_with_stable(&committed, &stable_prefix);
+                    let volatile = text
+                        .strip_prefix(&stable_prefix)
+                        .unwrap_or(&text)
+                        .to_string();
+                    if stable_prefix != stable_before || !volatile.trim().is_empty() {
+                        if !send_event(socket, "tentative", &volatile, &display, &volatile).await {
                             return SessionEnd::Disconnected;
                         }
                     }
@@ -369,6 +408,37 @@ async fn run_chunked_stream(
     SessionEnd::Completed
 }
 
+/// A stable word prefix shared by two hypotheses.
+fn common_prefix<'a>(a: &'a str, b: &str) -> &'a str {
+    let mut end = 0;
+    for ((offset, left), right) in a.char_indices().zip(b.chars()) {
+        if left != right {
+            break;
+        }
+        end = offset + left.len_utf8();
+    }
+    &a[..end]
+}
+
+/// Trim a common prefix back to the last complete word, so a half-received
+/// word is never committed.
+fn word_boundary(prefix: &str) -> &str {
+    match prefix.rfind(char::is_whitespace) {
+        Some(index) => prefix[..index].trim_end(),
+        None => "",
+    }
+}
+
+/// Committed chunk text plus the stable prefix of the uncommitted tail.
+fn display_with_stable(parts: &[String], stable: &str) -> String {
+    let committed = committed_text(parts);
+    match (committed.is_empty(), stable.is_empty()) {
+        (true, _) => stable.to_string(),
+        (false, true) => committed,
+        (false, false) => format!("{committed} {stable}"),
+    }
+}
+
 /// The flicker-free committed prefix that tentative frames extend.
 fn committed_text(parts: &[String]) -> String {
     join_parts(parts.iter().map(String::as_str))
@@ -384,6 +454,11 @@ struct Start {
 
 /// How long a client may hold the socket open before sending `start`.
 const START_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Consecutive agreeing hypotheses needed before a word prefix is shown as
+/// committed. The text is display-only: the audio stays buffered until a real
+/// commit window ends, so a rare disagreement can still revise it.
+const STABLE_AGREEMENT: usize = 2;
 
 /// How long an established stream may stay silent before it is closed.
 const READ_IDLE_TIMEOUT: Duration = Duration::from_secs(300);

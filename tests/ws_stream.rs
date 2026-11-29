@@ -287,6 +287,50 @@ async fn tentative_then_commit_without_duplicating_text() {
     assert_server_closed(&mut ws).await;
 }
 
+/// Two agreeing hypotheses promote a complete word prefix into the displayed
+/// committed text; the tail stays tentative until the audio window commits.
+#[tokio::test]
+async fn stable_prefix_is_committed_after_agreement() {
+    let engine = common::stub_engine(
+        vec![common::model("m")],
+        "stub",
+        |_pcm, _options, _cancel| Ok(Transcript::text_only("hello world")),
+    );
+    let cfg = cfg(&[
+        "--parallel",
+        "2",
+        "--chunk-max-sec",
+        "3",
+        "--stream-window-sec",
+        "2",
+        "--stream-hop-sec",
+        "0.5",
+    ]);
+    let base = spawn_app_with_cfg(engine, auth_keys(&[]), cfg).await;
+    let mut ws = connect_ws(&base, None).await;
+
+    send_json(&mut ws, json!({"type": "start"})).await;
+    let mut stable_seen = false;
+    for _ in 0..3 {
+        ws.send(Message::Binary(sine_frame(8000).into()))
+            .await
+            .expect("send binary");
+        let frame = recv_json(&mut ws).await;
+        assert_eq!(frame["type"], "tentative");
+        if frame["committed"] == "hello" {
+            assert_eq!(frame["tentative"], " world");
+            stable_seen = true;
+        }
+    }
+    assert!(stable_seen, "the repeated prefix was never committed");
+
+    send_json(&mut ws, json!({"type": "stop"})).await;
+    let final_msg = recv_event(&mut ws).await;
+    assert_eq!(final_msg["type"], "final");
+    assert_eq!(final_msg["text"], "hello world");
+    assert_server_closed(&mut ws).await;
+}
+
 /// A truncated/repeating decode keeps a partial transcript; the fallback
 /// stream delivers it as the final text instead of closing empty.
 #[tokio::test]
