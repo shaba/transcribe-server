@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 ///
 /// Keys are stored as SHA-256 digests, so the lookup does not compare the
 /// secret bytes and a timing probe cannot learn a key prefix.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct AuthKeys {
     hashes: Arc<HashSet<[u8; 32]>>,
 }

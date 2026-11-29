@@ -79,11 +79,9 @@ fn init_tracing(verbose: bool) {
 }
 
 fn auth_keys(cfg: &Config) -> Result<AuthKeys, String> {
-    let keys: std::collections::HashSet<String> = cfg
+    let keys = cfg
         .all_api_keys()
-        .map_err(|e| format!("reading API keys: {e}"))?
-        .into_iter()
-        .collect();
+        .map_err(|e| format!("reading API keys: {e}"))?;
     Ok(AuthKeys::new(keys))
 }
 
