@@ -1,7 +1,8 @@
 //! Exercise the on-demand listener and real child lifecycle with FakeEngine.
 #![cfg(unix)]
 
-use std::process::Stdio;
+mod common;
+
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
@@ -9,7 +10,6 @@ use reqwest::{Client, StatusCode, multipart};
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::net::TcpStream;
-use tokio::process::Command;
 use tokio::time::{sleep, timeout};
 use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
 
@@ -40,21 +40,18 @@ async fn next_listener(
 
 #[tokio::test]
 async fn idle_supervisor_exits_on_sigterm_without_a_connection() {
-    let mut server = Command::new(env!("CARGO_BIN_EXE_transcribe-server"))
-        .args([
-            "--host",
-            "127.0.0.1",
-            "--port",
-            "0",
-            "--engine",
-            "fake",
-            "--idle-timeout",
-            "1",
-        ])
-        .stdout(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
+    let mut command = common::server_command();
+    command.args([
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "0",
+        "--engine",
+        "fake",
+        "--idle-timeout",
+        "1",
+    ]);
+    let mut server = command.spawn().unwrap();
     let mut logs = BufReader::new(server.stdout.take().unwrap()).lines();
     next_listener(&mut logs).await;
     let pid = server.id().unwrap();
@@ -71,7 +68,8 @@ async fn idle_supervisor_exits_on_sigterm_without_a_connection() {
 }
 
 async fn direct_worker(args: &[&str]) -> (tokio::process::Child, String) {
-    let mut worker = Command::new(env!("CARGO_BIN_EXE_transcribe-server"))
+    let mut command = common::server_command();
+    command
         .args([
             "--worker-mode",
             "direct",
@@ -85,11 +83,8 @@ async fn direct_worker(args: &[&str]) -> (tokio::process::Child, String) {
         .args(args)
         .env("TRANSCRIBE_IDLE_TIMEOUT", "1")
         .env("RUST_LOG", "info")
-        .env("NO_COLOR", "1")
-        .stdout(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
+        .env("NO_COLOR", "1");
+    let mut worker = command.spawn().unwrap();
     let mut logs = BufReader::new(worker.stdout.take().unwrap()).lines();
     let addr = next_listener(&mut logs).await;
     tokio::spawn(async move { while let Ok(Some(_)) = logs.next_line().await {} });
@@ -139,7 +134,8 @@ async fn loaded_override_keeps_loaded_worker_past_default_timeout() {
 #[tokio::test]
 async fn worker_wakes_serves_requests_and_unloads() {
     let tmp = tempfile::tempdir().expect("test tempdir");
-    let mut server = Command::new(env!("CARGO_BIN_EXE_transcribe-server"))
+    let mut command = common::server_command();
+    command
         .args([
             "--host",
             "127.0.0.1",
@@ -154,11 +150,8 @@ async fn worker_wakes_serves_requests_and_unloads() {
         ])
         .env("TMPDIR", tmp.path())
         .env("RUST_LOG", "info")
-        .env("NO_COLOR", "1")
-        .stdout(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .expect("start server");
+        .env("NO_COLOR", "1");
+    let mut server = command.spawn().expect("start server");
     let mut logs = BufReader::new(server.stdout.take().unwrap()).lines();
     let addr = next_listener(&mut logs).await;
     #[cfg(target_os = "linux")]

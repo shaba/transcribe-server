@@ -5,9 +5,7 @@ mod common;
 
 use std::sync::Arc;
 
-use clap::Parser;
-use common::{auth_keys, json_body, spawn_app, spawn_app_with_cfg, spawn_fake_app};
-use transcribe_server::config::Config;
+use common::{auth_keys, cfg, json_body, spawn_app, spawn_app_with_cfg, spawn_fake_app};
 use transcribe_server::engine::fake::FakeEngine;
 use transcribe_server::engine::{
     CancelFlag, EngineError, ModelInfo, SttEngine, TranscribeOptions, Transcript,
@@ -216,9 +214,7 @@ async fn transcriptions_pnc_and_itn_fields_reach_the_engine() {
 /// field overrides them.
 #[tokio::test]
 async fn transcriptions_pnc_falls_back_to_the_server_default() {
-    let cfg = Arc::new(
-        Config::try_parse_from(["ts", "--pnc", "on", "--itn", "off"]).expect("parse config"),
-    );
+    let cfg = cfg(&["--pnc", "on", "--itn", "off"]);
     let base = spawn_app_with_cfg(Arc::new(FakeEngine), auth_keys(&[]), cfg).await;
 
     let resp =
@@ -395,10 +391,7 @@ async fn transcriptions_verbose_json_has_openai_shape() {
 /// and the segments must run 0.0, 0.5, 1.0, 1.5 -- not 0.0 four times.
 #[tokio::test]
 async fn transcriptions_verbose_json_timestamps_are_absolute_across_chunks() {
-    let cfg = Arc::new(
-        Config::try_parse_from(["ts", "--parallel", "2", "--chunk-max-sec", "0.5"])
-            .expect("parse config"),
-    );
+    let cfg = cfg(&["--parallel", "2", "--chunk-max-sec", "0.5"]);
     let base = spawn_app_with_cfg(Arc::new(FakeEngine), auth_keys(&[]), cfg).await;
     let form =
         transcription_form(wav_16k_mono(2.0), "audio.wav").text("response_format", "verbose_json");
@@ -480,10 +473,7 @@ async fn transcriptions_without_key_is_401_when_keys_configured() {
 
 #[tokio::test]
 async fn transcriptions_oversized_body_is_413_with_api_error_shape() {
-    let cfg = Arc::new(
-        Config::try_parse_from(["ts", "--parallel", "2", "--max-upload-mb", "1"])
-            .expect("parse config"),
-    );
+    let cfg = cfg(&["--parallel", "2", "--max-upload-mb", "1"]);
     let base = spawn_app_with_cfg(Arc::new(FakeEngine), auth_keys(&[]), cfg).await;
     // ~70 s of 16-bit PCM is ~2.2 MB, over the 1 MB limit.
     let form = transcription_form(wav_16k_mono(70.0), "audio.wav");
@@ -501,46 +491,6 @@ async fn transcriptions_oversized_body_is_413_with_api_error_shape() {
 
 /// An engine that never finishes on its own, so a test can observe what
 /// happens to a run whose client goes away.
-struct NeverFinishes {
-    /// Set once the engine call has started, so the test knows the request
-    /// reached it before dropping the connection.
-    running: Arc<std::sync::atomic::AtomicBool>,
-    /// Set when the call returns because it was cancelled.
-    cancelled: Arc<std::sync::atomic::AtomicBool>,
-}
-
-impl SttEngine for NeverFinishes {
-    fn transcribe(
-        &self,
-        _pcm: &[f32],
-        _options: &TranscribeOptions,
-        cancel: &CancelFlag,
-    ) -> Result<Transcript, EngineError> {
-        use std::sync::atomic::Ordering;
-        self.running.store(true, Ordering::SeqCst);
-        // A real engine polls its own abort callback; this stands in for it.
-        for _ in 0..1_000 {
-            if cancel.is_cancelled() {
-                self.cancelled.store(true, Ordering::SeqCst);
-                return Err(EngineError::Cancelled);
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        Ok(Transcript::text_only("never reached"))
-    }
-
-    fn models(&self) -> Vec<ModelInfo> {
-        vec![ModelInfo {
-            id: "slow".to_string(),
-            ..ModelInfo::default()
-        }]
-    }
-
-    fn backend(&self) -> String {
-        "slow".to_string()
-    }
-}
-
 /// A blocking engine call outlives the future waiting on it, so a client that
 /// hangs up mid-transcription would otherwise keep a core and the engine slot
 /// busy until the audio ran out.
@@ -550,9 +500,22 @@ async fn a_dropped_connection_cancels_the_run() {
 
     let running = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let engine = Arc::new(NeverFinishes {
-        running: Arc::clone(&running),
-        cancelled: Arc::clone(&cancelled),
+    let engine = common::stub_engine(vec![common::model("slow")], "slow", {
+        let running = Arc::clone(&running);
+        let cancelled = Arc::clone(&cancelled);
+        move |_pcm, _options, cancel| {
+            use std::sync::atomic::Ordering;
+            running.store(true, Ordering::SeqCst);
+            // A real engine polls its own abort callback; this stands in for it.
+            for _ in 0..1_000 {
+                if cancel.is_cancelled() {
+                    cancelled.store(true, Ordering::SeqCst);
+                    return Err(EngineError::Cancelled);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Ok(Transcript::text_only("never reached"))
+        }
     });
     let base = spawn_app(engine, auth_keys(&[])).await;
 
@@ -729,38 +692,6 @@ async fn translations_verbose_json_reports_the_produced_language() {
 
 /// An engine that ignores cancellation and always takes the same time, so a
 /// test can watch how many runs the server lets overlap.
-struct Sluggish {
-    active: Arc<std::sync::atomic::AtomicUsize>,
-    peak: Arc<std::sync::atomic::AtomicUsize>,
-}
-
-impl SttEngine for Sluggish {
-    fn transcribe(
-        &self,
-        _pcm: &[f32],
-        _options: &TranscribeOptions,
-        _cancel: &CancelFlag,
-    ) -> Result<Transcript, EngineError> {
-        use std::sync::atomic::Ordering;
-        let now = self.active.fetch_add(1, Ordering::SeqCst) + 1;
-        self.peak.fetch_max(now, Ordering::SeqCst);
-        std::thread::sleep(std::time::Duration::from_millis(300));
-        self.active.fetch_sub(1, Ordering::SeqCst);
-        Ok(Transcript::text_only("slow"))
-    }
-
-    fn models(&self) -> Vec<ModelInfo> {
-        vec![ModelInfo {
-            id: "slow".to_string(),
-            ..ModelInfo::default()
-        }]
-    }
-
-    fn backend(&self) -> String {
-        "slow".to_string()
-    }
-}
-
 /// --parallel bounds how many runs are in flight, and a client hanging up must
 /// not hand its slot away while the run it paid for is still going: a family
 /// that ignores the abort callback keeps computing, and the next request would
@@ -771,11 +702,19 @@ async fn an_abandoned_run_keeps_its_engine_slot_until_it_stops() {
 
     let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let peak = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let engine = Arc::new(Sluggish {
-        active: Arc::clone(&active),
-        peak: Arc::clone(&peak),
+    let engine = common::stub_engine(vec![common::model("slow")], "slow", {
+        let active = Arc::clone(&active);
+        let peak = Arc::clone(&peak);
+        move |_pcm, _options, _cancel| {
+            use std::sync::atomic::Ordering;
+            let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+            peak.fetch_max(now, Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            active.fetch_sub(1, Ordering::SeqCst);
+            Ok(Transcript::text_only("slow"))
+        }
     });
-    let cfg = Arc::new(Config::try_parse_from(["ts", "--parallel", "1"]).expect("parse config"));
+    let cfg = cfg(&["--parallel", "1"]);
     let base = spawn_app_with_cfg(engine, auth_keys(&[]), cfg).await;
 
     // The first client gives up while its run is still going.

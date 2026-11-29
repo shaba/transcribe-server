@@ -5,14 +5,12 @@ mod common;
 
 use std::sync::Arc;
 
-use clap::Parser;
-use common::{auth_keys, sine_frame, spawn_app_with_cfg, spawn_fake_app};
+use common::{auth_keys, cfg, sine_frame, spawn_app_with_cfg, spawn_fake_app};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::json;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
-use transcribe_server::config::Config;
 use transcribe_server::engine::fake::FakeEngine;
 use transcribe_server::engine::{
     CancelFlag, EngineError, ModelInfo, StreamUpdate, SttEngine, SttStream, TranscribeOptions,
@@ -138,10 +136,7 @@ async fn binary_before_start_is_error() {
 /// the final is all partial texts joined with a space.
 #[tokio::test]
 async fn partials_drain_per_chunk_and_final_joins_all() {
-    let cfg = Arc::new(
-        Config::try_parse_from(["ts", "--parallel", "2", "--chunk-max-sec", "0.5"])
-            .expect("parse config"),
-    );
+    let cfg = cfg(&["--parallel", "2", "--chunk-max-sec", "0.5"]);
     let base = spawn_app_with_cfg(Arc::new(FakeEngine), auth_keys(&[]), cfg).await;
     let mut ws = connect_ws(&base, None).await;
 
@@ -226,12 +221,7 @@ impl SttEngine for NativeFake {
 
 #[tokio::test]
 async fn native_stream_bypasses_the_chunker() {
-    let base = spawn_app_with_cfg(
-        Arc::new(NativeFake),
-        auth_keys(&[]),
-        Arc::new(Config::try_parse_from(["ts"]).expect("parse config")),
-    )
-    .await;
+    let base = spawn_app_with_cfg(Arc::new(NativeFake), auth_keys(&[]), cfg(&[])).await;
     let mut ws = connect_ws(&base, None).await;
 
     send_json(&mut ws, json!({"type": "start"})).await;
@@ -255,20 +245,16 @@ async fn native_stream_bypasses_the_chunker() {
 /// commit frame then carries the same text as its committed prefix.
 #[tokio::test]
 async fn tentative_then_commit_without_duplicating_text() {
-    let cfg = Arc::new(
-        Config::try_parse_from([
-            "ts",
-            "--parallel",
-            "2",
-            "--chunk-max-sec",
-            "2",
-            "--stream-window-sec",
-            "1",
-            "--stream-hop-sec",
-            "0.5",
-        ])
-        .expect("parse config"),
-    );
+    let cfg = cfg(&[
+        "--parallel",
+        "2",
+        "--chunk-max-sec",
+        "2",
+        "--stream-window-sec",
+        "1",
+        "--stream-hop-sec",
+        "0.5",
+    ]);
     let base = spawn_app_with_cfg(Arc::new(FakeEngine), auth_keys(&[]), cfg).await;
     let mut ws = connect_ws(&base, None).await;
 
