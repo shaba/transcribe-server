@@ -188,69 +188,234 @@ async fn send_event(
     socket.send(Message::Text(frame.into())).await.is_ok()
 }
 
-/// Native stream loop: the family's own committed/tentative split drives the
-/// frames; no chunker or local buffer is involved.
-async fn run_native_stream(socket: &mut WebSocket, stream: Box<dyn SttStream>) -> SessionEnd {
-    let stream = Arc::new(Mutex::new(stream));
-    let mut last_committed = String::new();
-    loop {
-        match next_command(socket).await {
-            Ok(Incoming::Binary(bytes)) => {
-                let pcm = match pcm16_le(&bytes) {
-                    Ok(pcm) => pcm,
-                    Err(message) => return SessionEnd::Error(message),
-                };
-                let update = match native_feed(&stream, pcm).await {
-                    Ok(update) => update,
-                    Err(end) => return end,
-                };
-                if update.committed_changed {
-                    let delta = update
-                        .committed
-                        .strip_prefix(&last_committed)
-                        .unwrap_or(&update.committed)
-                        .to_string();
-                    last_committed = update.committed.clone();
-                    if !delta.is_empty()
-                        && !send_event(socket, "partial", &delta, &update.committed, "").await
-                    {
-                        return SessionEnd::Disconnected;
-                    }
-                }
-                if update.tentative_changed
-                    && !update.tentative.trim().is_empty()
-                    && !send_event(
-                        socket,
-                        "tentative",
-                        &update.tentative,
-                        &update.committed,
-                        &update.tentative,
-                    )
-                    .await
-                {
-                    return SessionEnd::Disconnected;
-                }
-                if update.is_final {
-                    let final_text = final_text(&update);
-                    if !send_event(socket, "final", &final_text, &final_text, "").await {
-                        return SessionEnd::Disconnected;
-                    }
-                    return SessionEnd::Completed;
-                }
-            }
-            Ok(Incoming::Stop) => break,
-            Err(end) => return end,
+struct NativeStream {
+    stream: Arc<Mutex<Box<dyn SttStream>>>,
+    last_committed: String,
+}
+
+impl NativeStream {
+    fn new(stream: Box<dyn SttStream>) -> Self {
+        Self {
+            stream: Arc::new(Mutex::new(stream)),
+            last_committed: String::new(),
         }
     }
-    let update = match native_finalize(&stream).await {
-        Ok(update) => update,
-        Err(end) => return end,
-    };
-    let final_text = final_text(&update);
-    if !send_event(socket, "final", &final_text, &final_text, "").await {
-        return SessionEnd::Disconnected;
+
+    async fn on_binary(
+        &mut self,
+        socket: &mut WebSocket,
+        bytes: Vec<u8>,
+    ) -> Result<(), SessionEnd> {
+        let pcm = pcm16_le(&bytes).map_err(SessionEnd::Error)?;
+        let update = native_feed(&self.stream, pcm).await?;
+        if update.committed_changed {
+            let delta = update
+                .committed
+                .strip_prefix(&self.last_committed)
+                .unwrap_or(&update.committed)
+                .to_string();
+            self.last_committed = update.committed.clone();
+            if !delta.is_empty()
+                && !send_event(socket, "partial", &delta, &update.committed, "").await
+            {
+                return Err(SessionEnd::Disconnected);
+            }
+        }
+        if update.tentative_changed
+            && !update.tentative.trim().is_empty()
+            && !send_event(
+                socket,
+                "tentative",
+                &update.tentative,
+                &update.committed,
+                &update.tentative,
+            )
+            .await
+        {
+            return Err(SessionEnd::Disconnected);
+        }
+        if update.is_final {
+            let text = final_text(&update);
+            if !send_event(socket, "final", &text, &text, "").await {
+                return Err(SessionEnd::Disconnected);
+            }
+            return Err(SessionEnd::Completed);
+        }
+        Ok(())
     }
-    SessionEnd::Completed
+
+    async fn finish(self, socket: &mut WebSocket) -> SessionEnd {
+        let update = match native_finalize(&self.stream).await {
+            Ok(update) => update,
+            Err(end) => return end,
+        };
+        let text = final_text(&update);
+        if !send_event(socket, "final", &text, &text, "").await {
+            return SessionEnd::Disconnected;
+        }
+        SessionEnd::Completed
+    }
+}
+
+struct ChunkedStream {
+    state: AppState,
+    options: Arc<TranscribeOptions>,
+    window_sec: f32,
+    window_len: usize,
+    hop_len: usize,
+    buffer: Vec<f32>,
+    committed: Vec<String>,
+    last_preview: usize,
+    stable_prefix: String,
+    pending_prefix: String,
+    agreement: usize,
+    last_hypothesis: String,
+}
+
+impl ChunkedStream {
+    fn new(state: &AppState, options: Arc<TranscribeOptions>) -> Self {
+        let window_sec = state
+            .chunk_max_sec(options.model.as_deref())
+            .min(state.cfg.stream_window_sec);
+        let window_len = window_samples(window_sec);
+        let hop_sec = state.cfg.stream_hop_sec.min(window_sec);
+        Self {
+            state: state.clone(),
+            options,
+            window_sec,
+            window_len,
+            hop_len: window_samples(hop_sec),
+            buffer: Vec::new(),
+            committed: Vec::new(),
+            last_preview: 0,
+            stable_prefix: String::new(),
+            pending_prefix: String::new(),
+            agreement: 0,
+            last_hypothesis: String::new(),
+        }
+    }
+
+    async fn on_binary(
+        &mut self,
+        socket: &mut WebSocket,
+        bytes: Vec<u8>,
+    ) -> Result<(), SessionEnd> {
+        let pcm = pcm16_le(&bytes).map_err(SessionEnd::Error)?;
+        self.buffer.extend(pcm);
+        // Commit full windows first; a silence near the window end is
+        // preferred, otherwise the window edge cuts.
+        while self.buffer.len() >= self.window_len {
+            let cut = first_cut(&self.buffer, self.window_sec, self.state.cfg.vad_threshold);
+            let chunk: Vec<f32> = self.buffer.drain(..cut).collect();
+            let state = self.state.clone();
+            let options = Arc::clone(&self.options);
+            let text = match transcribe(&state, chunk, &options).await {
+                Ok(text) => text,
+                Err(end) => return Err(end),
+            };
+            self.committed.push(text.clone());
+            self.stable_prefix.clear();
+            self.pending_prefix.clear();
+            self.agreement = 0;
+            self.last_hypothesis.clear();
+            let display = committed_text(&self.committed);
+            if !send_event(socket, "partial", &text, &display, "").await {
+                return Err(SessionEnd::Disconnected);
+            }
+            self.last_preview = 0;
+        }
+        // Re-decode only the uncommitted tail, at most once per hop.
+        if self.buffer.len() >= self.hop_len
+            && self.buffer.len() - self.last_preview >= self.hop_len
+        {
+            let state = self.state.clone();
+            let options = Arc::clone(&self.options);
+            let text = match transcribe(&state, self.buffer.clone(), &options).await {
+                Ok(text) => text,
+                Err(end) => return Err(end),
+            };
+            self.last_preview = self.buffer.len();
+            let candidate = word_boundary(common_prefix(&self.last_hypothesis, &text)).to_string();
+            let stable_before = self.stable_prefix.clone();
+            if candidate.starts_with(&self.stable_prefix)
+                && candidate.len() > self.stable_prefix.len()
+            {
+                if candidate == self.pending_prefix {
+                    self.agreement += 1;
+                } else {
+                    self.pending_prefix = candidate;
+                    self.agreement = 1;
+                }
+                if self.agreement >= STABLE_AGREEMENT {
+                    self.stable_prefix = self.pending_prefix.clone();
+                    self.agreement = 0;
+                }
+            } else if !self.stable_prefix.is_empty() && !text.starts_with(&self.stable_prefix) {
+                // The hypothesis diverged from what was shown as stable.
+                // Commit is display-only, so drop it rather than showing
+                // text the model no longer produces.
+                self.stable_prefix.clear();
+                self.pending_prefix.clear();
+                self.agreement = 0;
+            }
+            if !text.is_empty() {
+                self.last_hypothesis = text.clone();
+            }
+            let display = display_with_stable(&self.committed, &self.stable_prefix);
+            let volatile = text
+                .strip_prefix(&self.stable_prefix)
+                .unwrap_or(&text)
+                .to_string();
+            if self.stable_prefix != stable_before || !volatile.trim().is_empty() {
+                if !send_event(socket, "tentative", &volatile, &display, &volatile).await {
+                    return Err(SessionEnd::Disconnected);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn finish(mut self, socket: &mut WebSocket) -> SessionEnd {
+        if !self.buffer.is_empty() {
+            let remainder = std::mem::take(&mut self.buffer);
+            let state = self.state.clone();
+            let options = Arc::clone(&self.options);
+            match transcribe(&state, remainder, &options).await {
+                Ok(text) => self.committed.push(text),
+                Err(end) => return end,
+            }
+        }
+        let final_text = committed_text(&self.committed);
+        if !send_event(socket, "final", &final_text, &final_text, "").await {
+            return SessionEnd::Disconnected;
+        }
+        SessionEnd::Completed
+    }
+}
+
+enum StreamSession {
+    Native(NativeStream),
+    Chunked(ChunkedStream),
+}
+
+impl StreamSession {
+    async fn on_binary(
+        &mut self,
+        socket: &mut WebSocket,
+        bytes: Vec<u8>,
+    ) -> Result<(), SessionEnd> {
+        match self {
+            StreamSession::Native(session) => session.on_binary(socket, bytes).await,
+            StreamSession::Chunked(session) => session.on_binary(socket, bytes).await,
+        }
+    }
+
+    async fn finish(self, socket: &mut WebSocket) -> SessionEnd {
+        match self {
+            StreamSession::Native(session) => session.finish(socket).await,
+            StreamSession::Chunked(session) => session.finish(socket).await,
+        }
+    }
 }
 
 async fn run_session(socket: &mut WebSocket, state: &AppState) -> SessionEnd {
@@ -264,13 +429,24 @@ async fn run_session(socket: &mut WebSocket, state: &AppState) -> SessionEnd {
     let options = Arc::new(start_options(state, start));
     // A model with a native stream owns the whole session: feed it directly
     // and let the family decide when text commits. GigaAM and whisper return
-    // None here and take the chunked fallback below.
-    match state.engine.start_stream(&options) {
-        Ok(Some(stream)) => return run_native_stream(socket, stream).await,
-        Ok(None) => {}
+    // None here and take the chunked fallback.
+    let mut session = match state.engine.start_stream(&options) {
+        Ok(Some(stream)) => StreamSession::Native(NativeStream::new(stream)),
+        Ok(None) => StreamSession::Chunked(ChunkedStream::new(state, options)),
         Err(e) => return SessionEnd::Error(e.to_string()),
+    };
+    loop {
+        match next_command(socket).await {
+            Ok(Incoming::Binary(bytes)) => {
+                if let Err(end) = session.on_binary(socket, bytes).await {
+                    return end;
+                }
+            }
+            Ok(Incoming::Stop) => break,
+            Err(end) => return end,
+        }
     }
-    run_chunked_stream(socket, state, options).await
+    session.finish(socket).await
 }
 
 /// Fold the server defaults into the start frame. Kept separate so the
@@ -286,126 +462,6 @@ fn start_options(state: &AppState, start: Start) -> TranscribeOptions {
         pnc: start.pnc.or(state.cfg.pnc),
         itn: start.itn.or(state.cfg.itn),
     }
-}
-
-/// Fallback for families without a native stream: commit in windows and
-/// re-decode only the uncommitted tail.
-async fn run_chunked_stream(
-    socket: &mut WebSocket,
-    state: &AppState,
-    options: Arc<TranscribeOptions>,
-) -> SessionEnd {
-    // The commit window is the operator's chunk length capped by the
-    // streaming window: long-form models still get bounded re-decodes, and a
-    // short --chunk-max-sec keeps its old per-chunk behaviour.
-    let window_sec = state
-        .chunk_max_sec(options.model.as_deref())
-        .min(state.cfg.stream_window_sec);
-    let window_len = window_samples(window_sec);
-    let hop_sec = state.cfg.stream_hop_sec.min(window_sec);
-    let hop_len = window_samples(hop_sec);
-
-    let mut buffer: Vec<f32> = Vec::new();
-    let mut committed: Vec<String> = Vec::new();
-    // Samples already covered by the last tentative decode; reset on commit.
-    let mut last_preview = 0usize;
-    let mut stable_prefix = String::new();
-    let mut pending_prefix = String::new();
-    let mut agreement = 0usize;
-    let mut last_hypothesis = String::new();
-    loop {
-        match next_command(socket).await {
-            Ok(Incoming::Binary(bytes)) => {
-                let pcm = match pcm16_le(&bytes) {
-                    Ok(pcm) => pcm,
-                    Err(message) => return SessionEnd::Error(message),
-                };
-                buffer.extend(pcm);
-                // Commit full windows first; a silence near the window end is
-                // preferred, otherwise the window edge cuts.
-                while buffer.len() >= window_len {
-                    let cut = first_cut(&buffer, window_sec, state.cfg.vad_threshold);
-                    let chunk: Vec<f32> = buffer.drain(..cut).collect();
-                    let text = match transcribe(state, chunk, &options).await {
-                        Ok(text) => text,
-                        Err(end) => return end,
-                    };
-                    committed.push(text.clone());
-                    stable_prefix.clear();
-                    pending_prefix.clear();
-                    agreement = 0;
-                    last_hypothesis.clear();
-                    let display = committed_text(&committed);
-                    if !send_event(socket, "partial", &text, &display, "").await {
-                        return SessionEnd::Disconnected;
-                    }
-                    last_preview = 0;
-                }
-                // Re-decode only the uncommitted tail, at most once per hop.
-                // Re-encoding the whole buffer every hop would cost more than
-                // real time once the window is large.
-                if buffer.len() >= hop_len && buffer.len() - last_preview >= hop_len {
-                    let text = match transcribe(state, buffer.clone(), &options).await {
-                        Ok(text) => text,
-                        Err(end) => return end,
-                    };
-                    last_preview = buffer.len();
-                    let candidate =
-                        word_boundary(common_prefix(&last_hypothesis, &text)).to_string();
-                    let stable_before = stable_prefix.clone();
-                    if candidate.starts_with(&stable_prefix)
-                        && candidate.len() > stable_prefix.len()
-                    {
-                        if candidate == pending_prefix {
-                            agreement += 1;
-                        } else {
-                            pending_prefix = candidate;
-                            agreement = 1;
-                        }
-                        if agreement >= STABLE_AGREEMENT {
-                            stable_prefix = pending_prefix.clone();
-                            agreement = 0;
-                        }
-                    } else if !stable_prefix.is_empty() && !text.starts_with(&stable_prefix) {
-                        // The hypothesis diverged from what was shown as
-                        // stable. Commit is display-only, so drop it rather
-                        // than showing text the model no longer produces.
-                        stable_prefix.clear();
-                        pending_prefix.clear();
-                        agreement = 0;
-                    }
-                    if !text.is_empty() {
-                        last_hypothesis = text.clone();
-                    }
-                    let display = display_with_stable(&committed, &stable_prefix);
-                    let volatile = text
-                        .strip_prefix(&stable_prefix)
-                        .unwrap_or(&text)
-                        .to_string();
-                    if stable_prefix != stable_before || !volatile.trim().is_empty() {
-                        if !send_event(socket, "tentative", &volatile, &display, &volatile).await {
-                            return SessionEnd::Disconnected;
-                        }
-                    }
-                }
-            }
-            Ok(Incoming::Stop) => break,
-            Err(end) => return end,
-        }
-    }
-
-    if !buffer.is_empty() {
-        let remainder = std::mem::take(&mut buffer);
-        match transcribe(state, remainder, &options).await {
-            Ok(text) => committed.push(text),
-            Err(end) => return end,
-        }
-    }
-    let final_text = committed_text(&committed);
-    if !send_event(socket, "final", &final_text, &final_text, "").await {
-        return SessionEnd::Disconnected;
-    }
-    SessionEnd::Completed
 }
 
 /// A stable word prefix shared by two hypotheses.
