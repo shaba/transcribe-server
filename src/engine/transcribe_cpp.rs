@@ -25,7 +25,7 @@ use std::sync::{Arc, Mutex, mpsc};
 
 use transcribe_cpp::Task as CppTask;
 use transcribe_cpp::{
-    Backend, DeviceType, Feature, Itn, Model, ModelOptions, Pnc, RunOptions, Session,
+    Backend, Device, DeviceType, Feature, Itn, Model, ModelOptions, Pnc, RunOptions, Session,
     SessionOptions, StreamOptions, init_backends_default,
 };
 
@@ -46,6 +46,15 @@ struct LoadedModel {
     info: ModelInfo,
 }
 
+/// Model-loading knobs, grouped so call sites do not pass a row of booleans.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LoadOptions {
+    pub no_gpu: bool,
+    pub threads: Option<usize>,
+    pub device_index: Option<usize>,
+    pub no_mmap: bool,
+}
+
 /// Engine holding one loaded model per configured alias; the first spec is
 /// the default model (used when the request names no model or an unknown one).
 pub struct TranscribeCppEngine {
@@ -54,13 +63,7 @@ pub struct TranscribeCppEngine {
 }
 
 impl TranscribeCppEngine {
-    pub fn load(
-        specs: &[ModelSpec],
-        no_gpu: bool,
-        threads: Option<usize>,
-        device_index: Option<usize>,
-        no_mmap: bool,
-    ) -> Result<Self, EngineError> {
+    pub fn load(specs: &[ModelSpec], options: LoadOptions) -> Result<Self, EngineError> {
         if specs.is_empty() {
             return Err(EngineError::Failed(
                 "no models configured (use --model)".to_string(),
@@ -69,10 +72,13 @@ impl TranscribeCppEngine {
 
         Self::init_backends()?;
 
-        let model_options = Self::resolve_model_options(no_gpu, device_index, no_mmap)?;
+        let model_options =
+            Self::resolve_model_options(options.no_gpu, options.device_index, options.no_mmap)?;
         let session_options = SessionOptions {
             // 0 = library default thread count.
-            n_threads: threads.map_or(0, |t| i32::try_from(t).unwrap_or(i32::MAX)),
+            n_threads: options
+                .threads
+                .map_or(0, |t| i32::try_from(t).unwrap_or(i32::MAX)),
             ..SessionOptions::default()
         };
 
@@ -165,13 +171,21 @@ impl TranscribeCppEngine {
                 ..ModelOptions::default()
             });
         };
+        let device = Self::pick_device(index)?;
+        Self::validate_device(index, &device, no_gpu)?;
+        Ok(ModelOptions {
+            backend: if no_gpu { Backend::Cpu } else { Backend::Auto },
+            device: Some(device),
+            no_mmap,
+        })
+    }
 
+    /// Exact device lookup by the registry index it carries, not by position:
+    /// enumeration skips slots it cannot query, so the two differ exactly when
+    /// something is wrong.
+    fn pick_device(index: usize) -> Result<Device, EngineError> {
         let devices = transcribe_cpp::devices();
-        // Matched on the registry index the device carries, not on its
-        // position in this vector: enumeration skips slots it cannot query, so
-        // the two differ exactly when something is wrong -- and picking by
-        // position would then load a device the operator did not ask for.
-        let device = devices
+        devices
             .iter()
             .find(|d| d.index == Some(index))
             .cloned()
@@ -189,10 +203,12 @@ impl TranscribeCppEngine {
                         valid.join(", ")
                     }
                 ))
-            })?;
+            })
+    }
 
-        // ACCEL devices (BLAS, AMX) cannot be a primary device upstream; they
-        // are layered onto the CPU by asking for CpuAccel instead.
+    /// ACCEL devices (BLAS, AMX) cannot be primary; `--no-gpu` cannot accept a
+    /// non-CPU device.
+    fn validate_device(index: usize, device: &Device, no_gpu: bool) -> Result<(), EngineError> {
         if device.device_type == DeviceType::Accel {
             return Err(EngineError::Failed(format!(
                 "--device {index} is an accelerator ('{}'), which cannot run a \
@@ -209,12 +225,7 @@ impl TranscribeCppEngine {
                 device.kind
             )));
         }
-
-        Ok(ModelOptions {
-            backend: if no_gpu { Backend::Cpu } else { Backend::Auto },
-            device: Some(device),
-            no_mmap,
-        })
+        Ok(())
     }
 
     /// Requested alias if known, otherwise the default (first) model. Must
@@ -649,7 +660,7 @@ impl SttEngine for TranscribeCppEngine {
 
 #[cfg(test)]
 mod tests {
-    use super::{TranscribeCppEngine, convert, resolve_itn, resolve_pnc};
+    use super::{LoadOptions, TranscribeCppEngine, convert, resolve_itn, resolve_pnc};
     use crate::config::ModelSpec;
     use crate::engine::{CancelFlag, SttEngine, TranscribeOptions};
     use transcribe_cpp::{Backend, Itn, Pnc};
@@ -732,9 +743,15 @@ mod tests {
 
     #[test]
     fn load_without_specs_fails() {
-        let err = TranscribeCppEngine::load(&[], true, None, None, false)
-            .err()
-            .expect("load must fail without specs");
+        let err = TranscribeCppEngine::load(
+            &[],
+            LoadOptions {
+                no_gpu: true,
+                ..LoadOptions::default()
+            },
+        )
+        .err()
+        .expect("load must fail without specs");
         assert!(err.to_string().contains("no models configured"));
     }
 
@@ -744,9 +761,15 @@ mod tests {
             alias: "missing".to_string(),
             path: "/nonexistent/model.gguf".into(),
         }];
-        let err = TranscribeCppEngine::load(&specs, true, None, None, false)
-            .err()
-            .expect("load must fail for a missing file");
+        let err = TranscribeCppEngine::load(
+            &specs,
+            LoadOptions {
+                no_gpu: true,
+                ..LoadOptions::default()
+            },
+        )
+        .err()
+        .expect("load must fail for a missing file");
         let msg = err.to_string();
         assert!(msg.contains("missing"), "unexpected error: {msg}");
     }
@@ -766,9 +789,15 @@ mod tests {
         // to guarantee it is out of range regardless of the environment.
         let _ = TranscribeCppEngine::init_backends();
         let bad_index = transcribe_cpp::device_count() + 1000;
-        let err = TranscribeCppEngine::load(&specs, false, None, Some(bad_index), false)
-            .err()
-            .expect("out-of-range device index must fail");
+        let err = TranscribeCppEngine::load(
+            &specs,
+            LoadOptions {
+                device_index: Some(bad_index),
+                ..LoadOptions::default()
+            },
+        )
+        .err()
+        .expect("out-of-range device index must fail");
         let msg = err.to_string();
         assert!(msg.contains("not a registered"), "unexpected error: {msg}");
         assert!(msg.contains("--list-devices"), "unexpected error: {msg}");
@@ -828,7 +857,13 @@ mod tests {
             alias: "missing".to_string(),
             path: "/nonexistent/model.gguf".into(),
         }];
-        let _ = TranscribeCppEngine::load(&specs, true, None, None, false);
+        let _ = TranscribeCppEngine::load(
+            &specs,
+            LoadOptions {
+                no_gpu: true,
+                ..LoadOptions::default()
+            },
+        );
         assert!(
             transcribe_cpp::device_count() > 0,
             "no compute device registered after load(); backend modules were not loaded"
@@ -847,8 +882,14 @@ mod tests {
             alias: "test".to_string(),
             path: path.into(),
         }];
-        let engine =
-            TranscribeCppEngine::load(&specs, true, None, None, false).expect("load model");
+        let engine = TranscribeCppEngine::load(
+            &specs,
+            LoadOptions {
+                no_gpu: true,
+                ..LoadOptions::default()
+            },
+        )
+        .expect("load model");
         let cancel = CancelFlag::new();
         cancel.cancel();
         let err = engine
@@ -879,8 +920,14 @@ mod tests {
             alias: "stream".to_string(),
             path: model_path.into(),
         }];
-        let engine =
-            TranscribeCppEngine::load(&specs, true, None, None, false).expect("load model");
+        let engine = TranscribeCppEngine::load(
+            &specs,
+            LoadOptions {
+                no_gpu: true,
+                ..LoadOptions::default()
+            },
+        )
+        .expect("load model");
         let options = TranscribeOptions {
             model: Some("stream".to_string()),
             ..TranscribeOptions::default()
@@ -915,8 +962,14 @@ mod tests {
             alias: "test".to_string(),
             path: path.into(),
         }];
-        let engine =
-            TranscribeCppEngine::load(&specs, true, None, None, false).expect("load model");
+        let engine = TranscribeCppEngine::load(
+            &specs,
+            LoadOptions {
+                no_gpu: true,
+                ..LoadOptions::default()
+            },
+        )
+        .expect("load model");
         let cancel = CancelFlag::new();
         let pcm = vec![0.0f32; 40 * 16_000];
         let options = TranscribeOptions {
@@ -944,8 +997,14 @@ mod tests {
             alias: "test".to_string(),
             path: path.into(),
         }];
-        let engine =
-            TranscribeCppEngine::load(&specs, true, None, None, false).expect("load model");
+        let engine = TranscribeCppEngine::load(
+            &specs,
+            LoadOptions {
+                no_gpu: true,
+                ..LoadOptions::default()
+            },
+        )
+        .expect("load model");
         let models = engine.models();
         assert_eq!(models.len(), 1);
         assert_eq!(models[0].id, "test");

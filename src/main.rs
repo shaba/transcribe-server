@@ -137,10 +137,12 @@ fn build_engine(cfg: &Config) -> Result<Arc<dyn SttEngine>, String> {
                 }
                 let engine = transcribe_server::engine::transcribe_cpp::TranscribeCppEngine::load(
                     &cfg.model_specs(),
-                    cfg.no_gpu,
-                    cfg.threads,
-                    cfg.device,
-                    cfg.no_mmap,
+                    transcribe_server::engine::transcribe_cpp::LoadOptions {
+                        no_gpu: cfg.no_gpu,
+                        threads: cfg.threads,
+                        device_index: cfg.device,
+                        no_mmap: cfg.no_mmap,
+                    },
                 )
                 .map_err(|e| e.to_string())?;
                 Ok(Arc::new(engine))
