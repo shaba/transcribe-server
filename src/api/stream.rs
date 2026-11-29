@@ -108,14 +108,7 @@ async fn native_feed(
     pcm: Vec<f32>,
 ) -> Result<StreamUpdate, SessionEnd> {
     let stream = Arc::clone(stream);
-    match tokio::task::spawn_blocking(move || {
-        stream
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .feed(&pcm)
-    })
-    .await
-    {
+    match tokio::task::spawn_blocking(move || crate::lock_unpoisoned(&stream).feed(&pcm)).await {
         Ok(Ok(update)) => Ok(update),
         Ok(Err(e)) => Err(SessionEnd::Error(e.to_string())),
         Err(e) => Err(SessionEnd::Error(format!("stream task failed: {e}"))),
@@ -126,14 +119,7 @@ async fn native_finalize(
     stream: &Arc<Mutex<Box<dyn SttStream>>>,
 ) -> Result<StreamUpdate, SessionEnd> {
     let stream = Arc::clone(stream);
-    match tokio::task::spawn_blocking(move || {
-        stream
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .finalize()
-    })
-    .await
-    {
+    match tokio::task::spawn_blocking(move || crate::lock_unpoisoned(&stream).finalize()).await {
         Ok(Ok(update)) => Ok(update),
         Ok(Err(e)) => Err(SessionEnd::Error(e.to_string())),
         Err(e) => Err(SessionEnd::Error(format!("stream task failed: {e}"))),

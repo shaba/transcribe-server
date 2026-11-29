@@ -72,7 +72,7 @@ impl CancelFlag {
     /// A poisoned lock means a previous holder panicked while swapping the
     /// action; the value itself is a plain Option and stays usable.
     fn lock(&self) -> std::sync::MutexGuard<'_, Option<AbortAction>> {
-        self.0.abort.lock().unwrap_or_else(|e| e.into_inner())
+        crate::lock_unpoisoned(&self.0.abort)
     }
 }
 

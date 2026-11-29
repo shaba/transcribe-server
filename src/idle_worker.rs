@@ -25,6 +25,12 @@ use transcribe_server::config::{Config, WorkerMode};
 use transcribe_server::engine::{SttEngine, fake::FakeEngine};
 use transcribe_server::server::{AppState, UPLOAD_BODY_TIMEOUT, request_concurrency};
 
+fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 pub(super) fn run(cfg: Config, mode: WorkerMode) -> Result<(), String> {
     let aliases = match cfg.engine.as_str() {
         "fake" => FakeEngine.models().into_iter().map(|m| m.id).collect(),
@@ -233,7 +239,7 @@ struct Activity {
 struct Lease(Arc<Worker>);
 impl Drop for Lease {
     fn drop(&mut self) {
-        let mut a = self.0.activity.lock().unwrap();
+        let mut a = lock_unpoisoned(&self.0.activity);
         a.active -= 1;
         if a.active == 0 {
             a.idle_since = Instant::now();
@@ -242,7 +248,7 @@ impl Drop for Lease {
 }
 impl Worker {
     fn lease(self: &Arc<Self>) -> Result<Arc<Lease>, ApiError> {
-        let mut a = self.activity.lock().unwrap();
+        let mut a = lock_unpoisoned(&self.activity);
         if a.retiring {
             return Err(ApiError::busy());
         }
@@ -254,16 +260,13 @@ impl Worker {
         // The load belongs to the process, not the first HTTP request. A
         // disconnected caller must neither cancel nor duplicate a native load.
         let mut rx = {
-            let mut slot = self.ready.lock().unwrap();
+            let mut slot = lock_unpoisoned(&self.ready);
             // A failed load is retried, but not on every request: a persistent
             // misconfiguration would otherwise run a full native load per call.
             let stale = match slot.as_ref() {
                 Some(rx) => match &*rx.borrow() {
                     Some(Err(_)) => {
-                        let recent = self
-                            .failed_at
-                            .lock()
-                            .unwrap()
+                        let recent = lock_unpoisoned(&self.failed_at)
                             .is_some_and(|at| at.elapsed() < LOAD_RETRY_DELAY);
                         if recent {
                             return Err(ApiError::unavailable("model load failed; retry shortly"));
@@ -288,12 +291,12 @@ impl Worker {
                     let result = super::build_engine(&cfg).map(|e| AppState::new(e, cfg));
                     match &result {
                         Ok(_) => {
-                            loading.0.activity.lock().unwrap().models_loaded = true;
-                            *loading.0.failed_at.lock().unwrap() = None;
+                            lock_unpoisoned(&loading.0.activity).models_loaded = true;
+                            *lock_unpoisoned(&loading.0.failed_at) = None;
                         }
                         Err(e) => {
                             tracing::error!(%e, "engine initialization failed");
-                            *loading.0.failed_at.lock().unwrap() = Some(Instant::now());
+                            *lock_unpoisoned(&loading.0.failed_at) = Some(Instant::now());
                         }
                     }
                     tx.send_replace(Some(result));
@@ -325,7 +328,7 @@ impl Worker {
         }
         loop {
             tokio::time::sleep(Duration::from_secs(1)).await;
-            let mut a = self.activity.lock().unwrap();
+            let mut a = lock_unpoisoned(&self.activity);
             if a.active != 0 {
                 continue;
             }

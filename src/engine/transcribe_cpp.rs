@@ -589,10 +589,7 @@ impl SttEngine for TranscribeCppEngine {
         let options = cpp_run_options(entry, request)?;
         // A poisoned lock means a previous run panicked; the session itself
         // stays usable (the crate recovers its own locks the same way).
-        let mut session = entry
-            .session
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut session = crate::lock_unpoisoned(&entry.session);
         // run() blocks for the whole inference, so the only way to stop it is
         // the library's abort callback, polled between decode steps. A token
         // per call, cleared after: a token left installed would let a later
