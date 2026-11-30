@@ -29,6 +29,15 @@ ExecStart=/usr/bin/transcribe-server \
     --api-key-file %d/api-keys
 Restart=on-failure
 RestartSec=5
+# A decode that libav never returns from keeps a blocking thread, and the
+# runtime waits for blocking work on shutdown. The on-demand worker self-exits
+# 60 s after a stop signal, so bound stop just above that: the worker's clean
+# exit wins and SIGKILL is the backstop for the eager server or a decode still
+# stuck after it (the manager default would otherwise kill at 45 s).
+TimeoutStopSec=75
+# Signal only the main process (it forwards to an on-demand worker child);
+# at the timeout, SIGKILL the whole cgroup including any such child.
+KillMode=mixed
 
 [Install]
 WantedBy=multi-user.target

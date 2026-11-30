@@ -34,3 +34,14 @@ cargo build --release --locked --no-default-features \
 
 The runtime needs the usual FFmpeg shared libraries; the plugin does not
 bundle them.
+
+## Shutdown
+
+`TimeoutStopSec=75` sits just above the on-demand worker's own 60 s exit on a
+stop signal, so the worker's clean shutdown wins; the manager default here is
+45 s, which would otherwise SIGKILL before it. SIGKILL is the backstop for the
+eager server, or for a decode that libav never returns from and that keeps a
+blocking thread the runtime waits for. A stop can still cut a legitimately slow
+decode (its own hard deadline is 120 s). `KillMode=mixed` signals only the main
+process; in on-demand mode that process forwards to its worker child. At the
+deadline systemd SIGKILLs the whole cgroup, child included.
