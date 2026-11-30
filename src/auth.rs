@@ -14,12 +14,23 @@ pub struct AuthKeys {
     hashes: Arc<HashSet<[u8; 32]>>,
 }
 
+/// Overwrite a secret before its allocation is released. `String::clear` only
+/// sets the length, leaving the bytes in freed heap memory; the on-demand
+/// supervisor forks after reading keys, and a fork copies the whole heap.
+pub fn wipe_secret(secret: &mut String) {
+    // SAFETY: zero is a valid UTF-8 byte (U+0000), and the string is cleared
+    // right after, so no invalid UTF-8 is ever observed.
+    unsafe { secret.as_bytes_mut().fill(0) };
+    secret.clear();
+}
+
 impl AuthKeys {
     pub fn new(keys: impl IntoIterator<Item = String>) -> Self {
         let hashes = keys
             .into_iter()
-            .map(|key| {
+            .map(|mut key| {
                 let digest = Sha256::digest(key.as_bytes());
+                wipe_secret(&mut key);
                 let mut hash = [0u8; 32];
                 hash.copy_from_slice(&digest);
                 hash
@@ -125,6 +136,18 @@ mod tests {
         let resp = send(app(&["k1", "k2"]), Some("Bearer k1")).await;
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(body_string(resp).await, "pong");
+    }
+
+    #[test]
+    fn wipe_secret_zeroes_the_bytes_before_clearing() {
+        let mut key = String::from("secret");
+        let ptr = key.as_ptr();
+        wipe_secret(&mut key);
+        assert!(key.is_empty());
+        // The buffer is still allocated until the String drops; the bytes used
+        // to hold the key must already be zero.
+        let bytes = unsafe { std::slice::from_raw_parts(ptr, 6) };
+        assert_eq!(bytes, &[0u8; 6]);
     }
 
     #[tokio::test]

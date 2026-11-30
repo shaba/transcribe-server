@@ -4,7 +4,7 @@ use std::sync::Arc;
 use clap::Parser;
 use tracing_subscriber::EnvFilter;
 
-use transcribe_server::auth::AuthKeys;
+use transcribe_server::auth::{AuthKeys, wipe_secret};
 use transcribe_server::config::Config;
 use transcribe_server::engine::SttEngine;
 use transcribe_server::engine::fake::FakeEngine;
@@ -86,8 +86,14 @@ fn auth_keys(cfg: &Config) -> Result<AuthKeys, String> {
 }
 
 #[tokio::main]
-async fn run(cfg: Config) -> Result<(), String> {
+async fn run(mut cfg: Config) -> Result<(), String> {
     let keys = auth_keys(&cfg)?;
+    // Keep only the hashes past this point: nothing else reads the raw keys,
+    // and wiping keeps them out of heap memory a later fork would copy.
+    for key in &mut cfg.api_key {
+        wipe_secret(key);
+    }
+    cfg.api_key.clear();
     if keys.is_empty() {
         tracing::warn!("no API keys configured, authentication is disabled");
     }

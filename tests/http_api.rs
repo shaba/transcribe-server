@@ -13,7 +13,8 @@ use transcribe_server::engine::{
 
 #[tokio::test]
 async fn health_reports_ok_backend_and_models() {
-    let base = spawn_fake_app(auth_keys(&[])).await;
+    let cfg = cfg(&["--parallel", "2", "--health-details"]);
+    let base = spawn_app_with_cfg(Arc::new(FakeEngine), auth_keys(&[]), cfg).await;
     let resp = reqwest::get(format!("{base}/health")).await.expect("GET");
     assert_eq!(resp.status(), 200);
     let json = json_body(resp).await;
@@ -85,6 +86,19 @@ async fn health_stays_open_when_keys_configured() {
     let base = spawn_fake_app(auth_keys(&["secret"])).await;
     let resp = reqwest::get(format!("{base}/health")).await.expect("GET");
     assert_eq!(resp.status(), 200);
+}
+
+/// `/health` is unauthenticated, so by default it must not reveal what is
+/// loaded; `--health-details` turns the backend/models in.
+#[tokio::test]
+async fn health_is_minimal_by_default() {
+    let base = spawn_fake_app(auth_keys(&[])).await;
+    let resp = reqwest::get(format!("{base}/health")).await.expect("GET");
+    assert_eq!(resp.status(), 200);
+    let json = json_body(resp).await;
+    assert_eq!(json["status"], "ok");
+    assert!(json.get("backend").is_none(), "{json}");
+    assert!(json.get("models").is_none(), "{json}");
 }
 
 /// In-memory 16 kHz mono i16 WAV with a 440 Hz tone (WAV fastpath input).

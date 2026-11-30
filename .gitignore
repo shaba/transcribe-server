@@ -2,3 +2,5 @@
 tests/fixtures/*.tmp
 /.claude/
 /.mcp.json
+api-keys
+*.api-keys

@@ -9,7 +9,7 @@ pub enum WorkerMode {
 }
 
 /// Command-line configuration, whisper.cpp/llama.cpp flag style.
-#[derive(clap::Parser, Debug, Clone)]
+#[derive(clap::Parser, Clone)]
 #[command(name = "transcribe-server", version, about)]
 pub struct Config {
     /// Address to bind the HTTP server to
@@ -40,6 +40,11 @@ pub struct Config {
     /// API key required in the Authorization header (repeatable)
     #[arg(long, env = "TRANSCRIBE_API_KEY")]
     pub api_key: Vec<String>,
+
+    /// Allow API keys passed inline via --api-key/TRANSCRIBE_API_KEY, which are
+    /// visible in process arguments and the environment
+    #[arg(long, env = "TRANSCRIBE_ALLOW_INLINE_API_KEY")]
+    pub allow_inline_api_key: bool,
 
     /// File with API keys, one per line
     #[arg(long, env = "TRANSCRIBE_API_KEY_FILE")]
@@ -144,6 +149,53 @@ pub struct Config {
     /// Verbose logging
     #[arg(short = 'v', long, env = "TRANSCRIBE_VERBOSE")]
     pub verbose: bool,
+
+    /// Include backend and model ids in the unauthenticated /health response
+    #[arg(long, env = "TRANSCRIBE_HEALTH_DETAILS")]
+    pub health_details: bool,
+}
+
+/// Debug that never prints key material. A derived `Debug` would put the keys
+/// verbatim into any future `tracing::debug!(?cfg)` line; this prints only how
+/// many keys were configured.
+impl std::fmt::Debug for Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        struct Redacted(usize);
+        impl std::fmt::Debug for Redacted {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "<{} keys redacted>", self.0)
+            }
+        }
+        f.debug_struct("Config")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("model", &self.model)
+            .field("threads", &self.threads)
+            .field("parallel", &self.parallel)
+            .field("api_key", &Redacted(self.api_key.len()))
+            .field("api_key_file", &self.api_key_file)
+            .field("allow_inline_api_key", &self.allow_inline_api_key)
+            .field("language", &self.language)
+            .field("chunk_max_sec", &self.chunk_max_sec)
+            .field("stream_window_sec", &self.stream_window_sec)
+            .field("stream_hop_sec", &self.stream_hop_sec)
+            .field("vad_threshold", &self.vad_threshold)
+            .field("max_upload_mb", &self.max_upload_mb)
+            .field("pnc", &self.pnc)
+            .field("itn", &self.itn)
+            .field("no_gpu", &self.no_gpu)
+            .field("no_mmap", &self.no_mmap)
+            .field("device", &self.device)
+            .field("list_devices", &self.list_devices)
+            .field("engine", &self.engine)
+            .field("worker_mode", &self.worker_mode)
+            .field("idle_timeout", &self.idle_timeout)
+            .field("idle_timeout_loaded", &self.idle_timeout_loaded)
+            .field("idle_timeout_unloaded", &self.idle_timeout_unloaded)
+            .field("verbose", &self.verbose)
+            .field("health_details", &self.health_details)
+            .finish()
+    }
 }
 
 fn at_least_one(s: &str) -> Result<usize, String> {
@@ -230,7 +282,19 @@ impl Config {
 
     /// All API keys: `--api-key` flags plus lines from `--api-key-file`,
     /// trimmed, empty lines skipped.
+    ///
+    /// Inline keys are refused unless `--allow-inline-api-key` is set: argv and
+    /// the environment are readable by other processes of the same user, so a
+    /// key file (or a systemd credential) is the safe channel.
     pub fn all_api_keys(&self) -> std::io::Result<Vec<String>> {
+        if !self.api_key.is_empty() && !self.allow_inline_api_key {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "inline API keys are disabled: --api-key and TRANSCRIBE_API_KEY are \
+                 visible in process arguments and the environment; use --api-key-file \
+                 or a systemd credential, or pass --allow-inline-api-key to accept it",
+            ));
+        }
         let mut keys = self.api_key.clone();
         if let Some(path) = &self.api_key_file {
             let file = std::fs::File::open(path)?;
@@ -265,7 +329,9 @@ mod tests {
         assert!(cfg.model.is_empty());
         assert!(cfg.threads.is_none());
         assert!(cfg.api_key.is_empty());
+        assert!(!cfg.allow_inline_api_key);
         assert!(cfg.api_key_file.is_none());
+        assert!(!cfg.health_details);
         assert!(cfg.language.is_none());
         assert!(!cfg.no_gpu);
         assert!(!cfg.no_mmap);
@@ -413,6 +479,7 @@ mod tests {
             "ts",
             "--api-key",
             "k1",
+            "--allow-inline-api-key",
             "--api-key-file",
             file.path().to_str().unwrap(),
         ])
@@ -423,7 +490,38 @@ mod tests {
 
     #[test]
     fn all_api_keys_without_file() {
-        let cfg = Config::try_parse_from(["ts", "--api-key", "k1"]).unwrap();
+        let cfg =
+            Config::try_parse_from(["ts", "--api-key", "k1", "--allow-inline-api-key"]).unwrap();
         assert_eq!(cfg.all_api_keys().unwrap(), ["k1"]);
+    }
+
+    #[test]
+    fn inline_api_key_requires_opt_in() {
+        let cfg = Config::try_parse_from(["ts", "--api-key", "secret"]).unwrap();
+        let err = cfg.all_api_keys().expect_err("inline keys must be refused");
+        assert!(err.to_string().contains("--api-key-file"), "{err}");
+    }
+
+    #[test]
+    fn key_file_needs_no_opt_in() {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        writeln!(file, "from-file").unwrap();
+        let cfg = Config::try_parse_from(["ts", "--api-key-file", file.path().to_str().unwrap()])
+            .unwrap();
+        assert_eq!(cfg.all_api_keys().unwrap(), ["from-file"]);
+    }
+
+    #[test]
+    fn debug_never_prints_key_material() {
+        let cfg = Config::try_parse_from([
+            "ts",
+            "--api-key",
+            "super-secret-key",
+            "--allow-inline-api-key",
+        ])
+        .unwrap();
+        let rendered = format!("{cfg:?}");
+        assert!(!rendered.contains("super-secret-key"), "{rendered}");
+        assert!(rendered.contains("1 keys redacted"), "{rendered}");
     }
 }

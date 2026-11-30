@@ -151,6 +151,8 @@ async fn worker_wakes_serves_requests_and_unloads() {
             "1",
             "--api-key",
             KEY,
+            "--allow-inline-api-key",
+            "--health-details",
         ])
         .env("TMPDIR", tmp.path())
         .env("RUST_LOG", "info")

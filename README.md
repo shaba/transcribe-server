@@ -178,13 +178,23 @@ Container Toolkit on the host. Check visibility with
 `docker run --rm --gpus all transcribe-server:cuda --list-devices`.
 
 Place a compatible GGUF in `./models/model.gguf` (readable by UID 65532).
-Set `TRANSCRIBE_API_KEY` in your environment, then run:
+Set `TRANSCRIBE_API_KEY` in your environment, then run. A key file avoids
+putting the secret in the container environment; the container runs as UID
+65532, so give the file to that user and keep it private:
 
 ```sh
-docker run --rm -p 127.0.0.1:8010:8010 -e TRANSCRIBE_API_KEY \
+(umask 077; printf '%s\n' "$TRANSCRIBE_API_KEY" > api-keys)
+sudo chown 65532:65532 api-keys
+
+docker run --rm -p 127.0.0.1:8010:8010 \
+  -e TRANSCRIBE_API_KEY_FILE=/keys/api-keys \
+  --mount type=bind,src="$PWD/api-keys",dst=/keys/api-keys,readonly \
   --mount type=bind,src="$PWD/models",dst=/models,readonly \
   transcribe-server:cpu -m /models/model.gguf
 ```
+
+Inline keys also work but need `-e TRANSCRIBE_ALLOW_INLINE_API_KEY=true`; they
+are visible in the container environment.
 
 For CUDA, add `--gpus all` before the image name and use `transcribe-server:cuda`.
 Check `curl -fsS http://127.0.0.1:8010/health`, then try the transcription
@@ -196,8 +206,10 @@ for CPU, or `build: {context: ., dockerfile: Dockerfile.cuda}` and
 ## Running
 
 ```sh
-# Real engine: serve one model (alias derived from the file stem)
-transcribe-server -m /var/lib/transcribe/models/gigaam-v3-e2e-rnnt-Q8_0.gguf --api-key secret
+# Real engine: serve one model (alias derived from the file stem). Inline keys
+# need --allow-inline-api-key: argv is visible in ps(1); prefer --api-key-file.
+transcribe-server -m /var/lib/transcribe/models/gigaam-v3-e2e-rnnt-Q8_0.gguf \
+    --api-key secret --allow-inline-api-key
 
 # Multiple models with explicit aliases; the first one is the default
 transcribe-server -m ru=/models/gigaam-v3.gguf -m en=/models/whisper-large-v3.gguf
@@ -217,8 +229,10 @@ Every flag can also be set through its environment variable (flag wins).
 | `-m`, `--model` | `TRANSCRIBE_MODEL` | (none) | Model to serve: `alias=path` or `path` (repeatable; first is the default model) |
 | `-t`, `--threads` | `TRANSCRIBE_THREADS` | library default | Number of CPU threads for inference |
 | `--parallel` | `TRANSCRIBE_PARALLEL` | `1` | Max number of transcriptions processed in parallel |
-| `--api-key` | `TRANSCRIBE_API_KEY` | (none) | API key required in the Authorization header (repeatable) |
+| `--api-key` | `TRANSCRIBE_API_KEY` | (none) | API key required in the Authorization header (repeatable; needs `--allow-inline-api-key`) |
 | `--api-key-file` | `TRANSCRIBE_API_KEY_FILE` | (none) | File with API keys, one per line |
+| `--allow-inline-api-key` | `TRANSCRIBE_ALLOW_INLINE_API_KEY` | off | Accept keys passed inline, which are visible in process arguments and the environment |
+| `--health-details` | `TRANSCRIBE_HEALTH_DETAILS` | off | Add backend and model ids to the unauthenticated `/health` response |
 | `--language` | `TRANSCRIBE_LANGUAGE` | auto-detect | Default transcription language |
 | `--chunk-max-sec` | `TRANSCRIBE_CHUNK_MAX_SEC` | `25` | Max chunk length in seconds for long-form audio (lowered to the model's own limit when it reports a shorter one) |
 | `--stream-window-sec` | `TRANSCRIBE_STREAM_WINDOW_SEC` | `5` | Commit window in seconds for WebSocket streaming; capped by `--chunk-max-sec` |
@@ -313,17 +327,21 @@ Plain model listing returns configured aliases without loading the engine
 or resetting the timer; the wake-up response includes the loaded model
 metadata. Any connection, including a health probe, can start the HTTP
 worker; `HEAD` requests and `/health` never load the models.
-With on-demand inference enabled, `/health` reports
+With on-demand inference enabled, `/health` (with `--health-details`) reports
 `"backend":"on-demand"` and checks the listener, not model readiness.
 
 ## API
 
 ### Authentication
 
-If at least one API key is configured (`--api-key` / `--api-key-file`), all
-`/v1/*` endpoints require `Authorization: Bearer <key>`; `/health` is always
-open. With no keys configured, authentication is disabled entirely
-(llama.cpp style).
+If at least one API key is configured, all `/v1/*` endpoints require
+`Authorization: Bearer <key>`; `/health` is always open and by default returns
+only `{"status":"ok"}`. With no keys configured, authentication is disabled
+entirely (llama.cpp style).
+
+Prefer `--api-key-file` (or a systemd credential): `--api-key` and
+`TRANSCRIBE_API_KEY` are readable in `ps` and `/proc/<pid>/environ`, so they are
+refused unless `--allow-inline-api-key` is also given.
 
 Errors use the OpenAI JSON shape:
 
@@ -591,11 +609,21 @@ configured aliases; add `?wakeup` for loaded model metadata.
 
 ### GET /health
 
-Unauthenticated liveness/info endpoint:
+Unauthenticated liveness endpoint. By default it says nothing about the
+deployment:
+
+```json
+{"status":"ok"}
+```
+
+`--health-details` adds the backend and model ids:
 
 ```json
 {"status":"ok","backend":"cuda","models":["ru"]}
 ```
+
+Any client that can reach the port can read those, which is why they are
+opt-in.
 
 ## Open WebUI
 

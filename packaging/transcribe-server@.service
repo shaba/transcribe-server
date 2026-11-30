@@ -13,7 +13,12 @@ ProtectSystem=strict
 SupplementaryGroups=video render
 EnvironmentFile=/etc/transcribe/%i.env
 # Optional per-instance key file: keep it root-owned 0640, systemd exposes a
-# copy in %d. SetCredential= is the fallback systemd uses when LoadCredential=
+# copy in %d. This is the preferred key channel; --api-key and
+# TRANSCRIBE_API_KEY are visible in argv/environ and are refused without
+# --allow-inline-api-key. A host-encrypted credential created with
+# `systemd-creds encrypt` replaces the plain file the same way (uncomment the
+# last line and drop LoadCredential=).
+# SetCredential= is the fallback systemd uses when LoadCredential=
 # finds no file - without it systemd refuses to start an instance that has no
 # key file, while running with no key at all is a supported mode (auth off, as
 # expected on the default 127.0.0.1 bind). The value must not be empty, or the
@@ -21,6 +26,7 @@ EnvironmentFile=/etc/transcribe/%i.env
 # skips blank lines, hence no key is configured.
 SetCredential=api-keys:\n
 LoadCredential=api-keys:/etc/transcribe/%i.api-keys
+#LoadCredentialEncrypted=api-keys:/etc/transcribe/%i.api-keys.cred
 # Shared prefix (linking mode 3): put the prefix lib dir on the loader path.
 #Environment=LD_LIBRARY_PATH=/opt/transcribe/lib64
 ExecStart=/usr/bin/transcribe-server \

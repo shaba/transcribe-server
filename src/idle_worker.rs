@@ -21,6 +21,7 @@ use transcribe_server::api::{
     stream::stream_with_guard,
     transcriptions,
 };
+use transcribe_server::auth::{AuthKeys, wipe_secret};
 use transcribe_server::config::{Config, WorkerMode};
 use transcribe_server::engine::{SttEngine, fake::FakeEngine};
 use transcribe_server::server::{AppState, common_layers};
@@ -31,7 +32,7 @@ fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-pub(super) fn run(cfg: Config, mode: WorkerMode) -> Result<(), String> {
+pub(super) fn run(mut cfg: Config, mode: WorkerMode) -> Result<(), String> {
     let aliases = match cfg.engine.as_str() {
         "fake" => FakeEngine.models().into_iter().map(|m| m.id).collect(),
         "transcribe" if cfg.model.is_empty() => {
@@ -45,18 +46,26 @@ pub(super) fn run(cfg: Config, mode: WorkerMode) -> Result<(), String> {
         "transcribe" => cfg.model_specs().into_iter().map(|s| s.alias).collect(),
         other => return Err(format!("unknown engine: {other}")),
     };
+    // Validate the key configuration before binding or forking: a refused
+    // inline key must be one startup error, not a child that exits on every
+    // probe. Only the hashes are kept from here on.
+    let keys = super::auth_keys(&cfg)?;
+    for key in &mut cfg.api_key {
+        wipe_secret(key);
+    }
+    cfg.api_key.clear();
     let listener = TcpListener::bind((cfg.host.as_str(), cfg.port))
         .map_err(|e| format!("binding listener: {e}"))?;
     listener.set_nonblocking(true).map_err(|e| e.to_string())?;
     match mode {
-        WorkerMode::Supervised => parent(cfg, aliases, listener),
+        WorkerMode::Supervised => parent(cfg, keys, aliases, listener),
         WorkerMode::Direct => {
             super::init_tracing(cfg.verbose);
             tracing::info!(
                 "listening on http://{} (direct worker)",
                 listener.local_addr().map_err(|e| e.to_string())?
             );
-            serve(cfg, aliases, listener)
+            serve(cfg, keys, aliases, listener)
         }
     }
     .map_err(|e| format!("on-demand server: {e}"))
@@ -97,7 +106,12 @@ fn wait_for_connection(listener: &TcpListener, signals: &libc::sigset_t) -> io::
     Ok(())
 }
 
-fn parent(cfg: Config, aliases: Vec<String>, listener: TcpListener) -> io::Result<()> {
+fn parent(
+    cfg: Config,
+    keys: AuthKeys,
+    aliases: Vec<String>,
+    listener: TcpListener,
+) -> io::Result<()> {
     // Synchronous signal waiting avoids handlers, threads and the race between
     // checking a flag and sleeping in waitpid. Children restore the old mask.
     extern "C" fn caught(sig: libc::c_int) {
@@ -171,7 +185,7 @@ fn parent(cfg: Config, aliases: Vec<String>, listener: TcpListener) -> io::Resul
                     }
                 })?;
             super::init_tracing(cfg.verbose);
-            return serve(cfg, aliases, listener);
+            return serve(cfg, keys, aliases, listener);
         }
         drop(death);
         let mut stopping = false;
@@ -362,10 +376,14 @@ enum StopReason {
 }
 
 #[tokio::main(flavor = "current_thread")]
-async fn serve(cfg: Config, aliases: Vec<String>, listener: TcpListener) -> io::Result<()> {
-    // Keys are read here, after fork, so a supervised parent never holds them
-    // beyond what Config already carries from the command line.
-    let keys = super::auth_keys(&cfg).map_err(io::Error::other)?;
+async fn serve(
+    cfg: Config,
+    keys: AuthKeys,
+    aliases: Vec<String>,
+    listener: TcpListener,
+) -> io::Result<()> {
+    // `run` has already validated and hashed the keys and cleared the raw
+    // ones, so neither the supervisor nor this child holds the secrets.
     if keys.is_empty() {
         tracing::warn!("no API keys configured, authentication is disabled");
     }
@@ -431,6 +449,9 @@ async fn serve(cfg: Config, aliases: Vec<String>, listener: TcpListener) -> io::
     }
 }
 async fn health(State(w): State<Arc<Worker>>) -> Json<Value> {
+    if !w.cfg.health_details {
+        return Json(json!({"status":"ok"}));
+    }
     Json(json!({"status":"ok","backend":"on-demand","models":w.aliases}))
 }
 async fn models(
