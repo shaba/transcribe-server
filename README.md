@@ -109,7 +109,7 @@ transcribe-cpp-sys = { path = "/path/to/transcribe.cpp" }
 ```
 
 A patch only applies when the patched version satisfies the `[dependencies]`
-requirement (currently `^0.5.1`). If the checkout carries an older or a
+requirement (currently `^0.5.2`). If the checkout carries an older or a
 semver-incompatible version, bump the requirement in `Cargo.toml` to match —
 otherwise cargo warns `patch ... was not used in the crate graph` and silently
 keeps the crates.io version.
@@ -150,6 +150,10 @@ Notes:
   default) need nothing at runtime.
 - `TRANSCRIBE_DIR` is supported by the crates.io release since
   `transcribe-cpp-sys` 0.2.3, so mode 3 no longer needs the mode 2 patch.
+- The Rust crate and the library must agree on the public C ABI. 0.5.2 added
+  `device_uuid` to `transcribe_device_info`, so a 0.5.2 prefix needs
+  `transcribe-cpp` 0.5.2. A prefix built from `main` after the 0.5.2 tag is
+  the same ABI as long as the public header did not change.
 - Since 0.5 the plain-data types (`RunOptions`, `Transcript`, errors) live in
   `transcribe-cpp-types`; `transcribe-cpp` re-exports them, so nothing changes
   for this crate.
