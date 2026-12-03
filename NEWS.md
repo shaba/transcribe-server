@@ -7,6 +7,56 @@ Written by hand: what matters in a release is usually the sentence a commit
 list cannot produce -- which library version this one now requires, which
 default changed under you. Commits carry the detail, this carries the point.
 
+## 0.0.8
+
+### Requires
+
+- `transcribe-cpp` 0.5.2 (libtranscribe 0.5.2). The 0.5.2 release added
+  `device_uuid` to the device info struct, so the 0.5.1 bindings no longer
+  match a 0.5.2 library; keep the crate and the native library on the same
+  patch version. Builds against a system install (`TRANSCRIBE_DIR`) work as
+  before (see "Linking modes" in the README).
+- Rust 1.93 or newer, as before.
+- Unchanged system audio dependencies: libavformat / libavcodec / libavutil /
+  libswresample.
+
+### Breaking changes
+
+- Inline API keys are opt-in. `--api-key` and `TRANSCRIBE_API_KEY` are
+  readable in `ps` and `/proc/<pid>/environ`, so the server refuses to start
+  with them unless `--allow-inline-api-key` is also set. Use `--api-key-file`
+  or a systemd credential instead.
+- `/health` returns only `{"status":"ok"}`. The backend and model ids are
+  behind the new `--health-details` flag: the endpoint is unauthenticated, so
+  the default no longer tells a caller what is loaded. `/v1/models` is
+  unchanged and still requires the bearer key when keys are configured.
+
+### New
+
+- Chunked WebSocket streaming commits an agreed word prefix before the commit
+  window fills. When the model reports token timestamps, the prefix is placed
+  in the audio, its samples are dropped, and the prefix is sent as a `partial`
+  frame, so `partial.text` and `committed` both advance and the next tail
+  decode starts after it. Models that cannot place the prefix keep it
+  display-only and keep the audio buffered.
+- A truncated or repetition-stopped decode now delivers the partial
+  transcript it produced instead of closing with an empty final frame.
+
+### Fixed
+
+- A libav decode that never returns no longer holds a decode slot forever.
+  The request gives up after two minutes, and a separate thread budget caps
+  how many abandoned decodes can exist before new uploads are refused, so a
+  crafted file cannot strand the shared blocking pool.
+- The systemd unit sets `TimeoutStopSec=75` and `KillMode=mixed`, so a hung
+  decode cannot keep an instance from stopping.
+
+### Performance
+
+- The chunked WebSocket fallback keeps the uncommitted tail in a shared
+  buffer and hands the engine a range, instead of copying the whole tail on
+  every tentative hop.
+
 ## 0.0.7
 
 Internal refactoring; no user-facing behavior change.
