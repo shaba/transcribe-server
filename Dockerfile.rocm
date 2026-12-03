@@ -1,0 +1,42 @@
+FROM docker.io/rocm/dev-ubuntu-24.04:6.4.4@sha256:abca59c7122732bfebf17c93399d238f08196f0413179f513ace3de2297a0e44 AS build
+ARG RUST_VERSION=1.93.1
+ARG RUSTUP_VERSION=1.29.3
+# x86_64 rustup-init. This recipe currently targets linux/amd64.
+ARG RUSTUP_SHA256=b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        build-essential ca-certificates cmake curl libclang-dev pkg-config hipblas-dev rocblas-dev \
+        libavcodec-dev libavformat-dev libavutil-dev libswresample-dev \
+    && rm -rf /var/lib/apt/lists/*
+RUN curl --fail --silent --show-error --location \
+        "https://static.rust-lang.org/rustup/archive/${RUSTUP_VERSION}/x86_64-unknown-linux-gnu/rustup-init" \
+        -o /tmp/rustup-init \
+    && echo "${RUSTUP_SHA256}  /tmp/rustup-init" | sha256sum -c - \
+    && chmod +x /tmp/rustup-init \
+    && /tmp/rustup-init -y --profile minimal --default-toolchain "$RUST_VERSION" \
+    && rm /tmp/rustup-init
+ENV PATH=/root/.cargo/bin:/opt/rocm/bin:$PATH
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY src ./src
+COPY decoder ./decoder
+# Override for the target GPU; no GPU is required on the build host.
+ARG AMDGPU_TARGETS=gfx1100
+ARG CARGO_BUILD_JOBS=4
+RUN TRANSCRIBE_CMAKE_ARGS="-DTRANSCRIBE_X86_CONSERVATIVE=ON -DGGML_NATIVE=OFF -DAMDGPU_TARGETS=${AMDGPU_TARGETS}" \
+    cargo build --release --locked --features engine-transcribe,transcribe-cpp/rocm,transcribe-cpp/shared --bin transcribe-server \
+    && mkdir /opt/transcribe-lib \
+    && cp -a target/release/build/transcribe-cpp-sys-*/out/lib/*.so* /opt/transcribe-lib/
+
+FROM docker.io/rocm/dev-ubuntu-24.04:6.4.4@sha256:abca59c7122732bfebf17c93399d238f08196f0413179f513ace3de2297a0e44
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        libavcodec60 libavformat60 libavutil58 libswresample4 libstdc++6 curl hipblas rocblas \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=build /opt/transcribe-lib/ /usr/local/lib/
+RUN ldconfig
+COPY --from=build /src/target/release/transcribe-server /usr/local/bin/
+USER 65532:65532
+ENV TRANSCRIBE_HOST=0.0.0.0
+EXPOSE 8010
+HEALTHCHECK --interval=30s --timeout=3s --start-period=60s \
+    CMD curl -fsS http://127.0.0.1:8010/health || exit 1
+ENTRYPOINT ["/usr/local/bin/transcribe-server"]

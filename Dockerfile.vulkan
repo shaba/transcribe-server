@@ -1,0 +1,25 @@
+FROM docker.io/library/rust:1.93-trixie@sha256:ecbe59a8408895edd02d9ef422504b8501dd9fa1526de27a45b73406d734d659 AS build
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        cmake libclang-dev libavcodec-dev libavformat-dev libavutil-dev libswresample-dev \
+        libvulkan-dev glslc spirv-headers \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY src ./src
+COPY decoder ./decoder
+ARG CARGO_BUILD_JOBS=4
+RUN TRANSCRIBE_CMAKE_ARGS="-DTRANSCRIBE_X86_CONSERVATIVE=ON -DGGML_NATIVE=OFF" \
+    cargo build --release --locked --features engine-transcribe,transcribe-cpp/vulkan --bin transcribe-server
+
+FROM docker.io/library/debian:trixie-slim@sha256:a29215f6a35e51e22adffa17f89e9d2ef06214e64a2bad10d765c46aea49f11f
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        libavcodec61 libavformat61 libavutil59 libswresample5 libstdc++6 \
+        libvulkan1 mesa-vulkan-drivers curl \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=build /src/target/release/transcribe-server /usr/local/bin/
+USER 65532:65532
+ENV TRANSCRIBE_HOST=0.0.0.0 XDG_CACHE_HOME=/tmp
+EXPOSE 8010
+HEALTHCHECK --interval=30s --timeout=3s --start-period=60s \
+    CMD curl -fsS http://127.0.0.1:8010/health || exit 1
+ENTRYPOINT ["/usr/local/bin/transcribe-server"]
