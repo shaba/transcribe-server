@@ -294,7 +294,7 @@ where
     }
 }
 
-async fn transcribe_chunks(
+pub(super) async fn transcribe_chunks(
     state: &AppState,
     pcm: &[f32],
     options: Arc<TranscribeOptions>,

@@ -2,6 +2,7 @@ pub mod error;
 pub(crate) mod exec;
 pub mod health;
 pub mod models;
+pub mod realtime;
 pub mod stream;
 pub mod transcriptions;
 pub(crate) mod verbose;
@@ -20,6 +21,7 @@ pub fn v1_routes<S>(
     transcribe: MethodRouter<S>,
     translate: MethodRouter<S>,
     stream: MethodRouter<S>,
+    realtime: MethodRouter<S>,
     keys: AuthKeys,
 ) -> Router<S>
 where
@@ -30,6 +32,7 @@ where
         .route("/v1/audio/transcriptions", transcribe)
         .route("/v1/audio/translations", translate)
         .route("/v1/audio/stream", stream)
+        .route("/v1/realtime", realtime)
         .layer(middleware::from_fn_with_state(keys, require_api_key))
 }
 

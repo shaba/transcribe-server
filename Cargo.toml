@@ -37,6 +37,7 @@ transcribe-cpp = { version = "0.5.2", optional = true }
 tower-http = { version = "0.7.1", features = ["timeout"] }
 tower = { version = "0.5.3", features = ["limit"] }
 sha2 = "0.11.2"
+base64 = "0.23.1"
 
 [dev-dependencies]
 futures-util = "0.3.34"

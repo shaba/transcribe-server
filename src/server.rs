@@ -8,7 +8,7 @@ use axum::extract::DefaultBodyLimit;
 use axum::routing::{get, post};
 use tower_http::timeout::RequestBodyDeadlineLayer;
 
-use crate::api::{health, models, stream, transcriptions};
+use crate::api::{health, models, realtime, stream, transcriptions};
 use crate::auth::AuthKeys;
 use crate::config::Config;
 use crate::engine::{ModelInfo, SttEngine};
@@ -59,6 +59,9 @@ pub struct AppState {
     /// so one hung decode does not use up the whole quota; an exhausted pool
     /// answers 503.
     pub decode_threads: Arc<tokio::sync::Semaphore>,
+    /// Live `/v1/realtime` sessions. An upgraded connection leaves the
+    /// request-concurrency layer, so sessions are admitted here instead.
+    pub realtime_sessions: Arc<tokio::sync::Semaphore>,
 }
 
 impl AppState {
@@ -67,11 +70,13 @@ impl AppState {
         let decode_threads = Arc::new(tokio::sync::Semaphore::new(
             request_concurrency(&cfg) + DECODE_HANG_HEADROOM,
         ));
+        let realtime_sessions = Arc::new(tokio::sync::Semaphore::new(request_concurrency(&cfg)));
         Self {
             engine,
             cfg,
             sem,
             decode_threads,
+            realtime_sessions,
         }
     }
 
@@ -133,6 +138,7 @@ pub fn build_router(state: AppState, keys: AuthKeys) -> Router {
         post(transcriptions::transcribe),
         post(transcriptions::translate),
         get(stream::stream),
+        get(realtime::realtime),
         keys,
     );
     common_layers(

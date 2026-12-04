@@ -8,7 +8,7 @@ clients like Open WebUI can use it as a drop-in STT backend.
 
 Why: llama.cpp-style single-binary deployment for speech-to-text. No Python
 stack or external audio tools — decoding uses system libav and inference
-uses transcribe.cpp/ggml (CPU or CUDA). One binary plus a
+uses transcribe.cpp/ggml (CPU or optional GPU backends). One binary plus a
 GGUF model file is the whole install.
 
 Status: early development (0.0.8)
@@ -74,6 +74,21 @@ Device indices come from transcribe-cpp's compute-device registry, which is
 rebuilt every process start: an index is only valid for that one process and
 that one backend build (CPU-only vs. CUDA-enabled), never assume it carries
 over across restarts or machines.
+
+Vulkan and ROCm/HIP builds use upstream `transcribe-cpp` features:
+
+```sh
+cargo build --release --locked --features engine-transcribe,transcribe-cpp/vulkan
+TRANSCRIBE_CMAKE_ARGS="-DAMDGPU_TARGETS=gfx1100" \
+  cargo build --release --locked --features engine-transcribe,transcribe-cpp/rocm,transcribe-cpp/shared
+```
+
+Vulkan requires the Vulkan SDK headers, loader and `glslc`; ROCm requires a
+compatible HIP toolkit, hipBLAS and rocBLAS. Set `AMDGPU_TARGETS` to the target
+GPU architecture, not necessarily the build host's GPU. ROCm shared builds
+need transcribe.cpp and ROCm libraries on the runtime loader path. Backend and
+driver compatibility depends on the GPU, OS and toolkit. These options are
+independent of `--no-gpu`, which forces CPU inference.
 
 The link is static and self-contained by default. Two upstream features change
 that posture: `transcribe-cpp/shared` links a shared `libtranscribe`, and
@@ -164,13 +179,15 @@ Notes:
 
 ## Docker (Linux)
 
-From a clean checkout, choose one image. Both build the real inference engine
+From a clean checkout, choose one image. The recipes build the real inference engine
 from `Cargo.lock`, keep FFmpeg decoding enabled, and run as a non-root user.
-No model or API key is baked into either image.
+No model or API key is baked into an image.
 
 ```sh
 docker build -t transcribe-server:cpu .
 docker build -f Dockerfile.cuda -t transcribe-server:cuda .
+docker build -f Dockerfile.vulkan -t transcribe-server:vulkan .
+docker build -f Dockerfile.rocm -t transcribe-server:rocm .
 ```
 
 The CPU recipe does not require a GPU or tune the x86 instruction set to the
@@ -206,6 +223,50 @@ example below. The server binds to all interfaces *inside* the container;
 this example publishes it only on host loopback. In Compose, use `build: .`
 for CPU, or `build: {context: ., dockerfile: Dockerfile.cuda}` and
 `gpus: all` for NVIDIA (Compose 2.30+).
+
+### AMD/other Linux GPU containers
+
+The Vulkan image builds against Debian trixie Vulkan headers and uses Mesa's
+Vulkan driver in the container. The host must provide a compatible kernel DRM
+driver and accessible render node. The ROCm image uses ROCm 6.4.4 on Ubuntu
+24.04, targets linux/amd64 and defaults to `gfx1100`; rebuild for another GPU
+with `--build-arg AMDGPU_TARGETS=gfx...`. It uses the ROCm development image at
+runtime and is consequently large. ROCm also requires a compatible host
+AMDGPU driver and `/dev/kfd`. Check vendor support for the combination; building
+an image does not establish that every GPU or driver works. The container
+recipes were exercised on a Radeon RX 7900 XT (`gfx1100`): Vulkan with Mesa
+25.0.7 and ROCm 6.4.4 each enumerated the GPU and transcribed a Whisper sample.
+This is not a compatibility claim for other hardware or drivers.
+
+For a selected render node (adjust it to your GPU), the non-root container
+needs access to its numeric host group. Add `/dev/kfd` and its group for ROCm:
+
+```sh
+render=/dev/dri/renderD128
+docker run --rm --device "$render" --group-add "$(stat -c %g "$render")" \
+  transcribe-server:vulkan --list-devices
+docker run --rm --device "$render" --device /dev/kfd \
+  --group-add "$(stat -c %g "$render")" --group-add "$(stat -c %g /dev/kfd)" \
+  transcribe-server:rocm --list-devices
+```
+
+Add the same device and group options to the server invocation above. Device
+indices can change: inspect `--list-devices` on each machine and do not persist
+an index across process restarts. Check `--health-details` and the model-load
+logs to detect CPU fallback. `/health` is unauthenticated, and `--health-details`
+exposes backend and model identifiers; use it only where that disclosure is safe.
+Permissions, device selection and driver versions
+are host-specific; avoid `--privileged` as a workaround.
+
+An opt-in end-to-end smoke test checks the actual backend reported by health and
+a transcript substring (requires Docker, curl, Python 3, a readable GGUF and
+speech recording):
+
+```sh
+RENDER_DEVICE=/dev/dri/renderD128 DEVICE_INDEX=0 tools/gpu-smoke.sh \
+  vulkan transcribe-server:vulkan /path/to/model.gguf /path/to/speech.wav 'expected words'
+# Substitute rocm and transcribe-server:rocm for the HIP image.
+```
 
 ## Running
 
@@ -539,6 +600,20 @@ per hour). A decode that libav never returns from is abandoned after two
 minutes: its thread and both buffers stay alive until the codec returns
 (bounded by the decode pool), and further uploads are refused with 503 once
 that pool is full. Raise the limit only together with the RAM to back it.
+
+### WS /v1/realtime
+
+Transcription over the OpenAI Realtime API, for clients that record from a
+microphone. `?model=` picks the model. Send `input_audio_buffer.append` events
+with base64 PCM16 (16 kHz mono) and `input_audio_buffer.commit` when the speaker
+is done; the text arrives as
+`conversation.item.input_audio_transcription.completed`.
+
+The server does not detect the end of speech itself, and it has nothing to
+answer with: `response.create` is ignored.
+
+As many sessions run at once as `--parallel` allows, and at least two. One more
+is refused with 503.
 
 ### WS /v1/audio/stream
 
