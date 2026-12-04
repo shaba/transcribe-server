@@ -126,7 +126,6 @@ impl TranscribeCppEngine {
     /// is. It runs on the CPU: the model is tiny, and a GPU would only be
     /// taken away from transcription.
     pub fn load_vad(&mut self, path: &Path, no_mmap: bool) -> Result<(), EngineError> {
-        Self::init_backends()?;
         let failed = |e: transcribe_cpp::Error| {
             EngineError::Failed(format!("loading VAD model from {}: {e}", path.display()))
         };
@@ -711,11 +710,19 @@ impl SttEngine for TranscribeCppEngine {
             ..VadOptions::default()
         };
         let mut session = crate::lock_unpoisoned(vad);
-        // Same abort path as `transcribe`.
+        // Same abort path as `transcribe`, including the check for a cancel
+        // that landed before the abort action was installed.
         let token = transcribe_cpp::CancelToken::new();
         session.set_cancel_token(&token);
         let guard = cancel.on_cancel(Arc::new(move || token.cancel()));
-        let result = session.run(pcm, &options);
+        let result = if cancel.is_cancelled() {
+            Err(transcribe_cpp::Error::Aborted {
+                message: "cancelled before the VAD pass started".to_string(),
+                partial: None,
+            })
+        } else {
+            session.run(pcm, &options)
+        };
         drop(guard);
         session.clear_cancel_token();
         let result = result.map_err(|e| map_cpp_error("vad", e))?;

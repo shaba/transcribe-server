@@ -90,9 +90,6 @@ pub fn chunk_ranges(pcm: &[f32], max_sec: f32, vad_threshold: f32) -> Vec<Range<
     ranges
 }
 
-/// Fewest regions [`join_speech`] is ever asked to merge down to.
-pub const MIN_SPEECH_REGIONS: usize = 8;
-
 /// Join speech segments (sorted by time) into at most `max` regions.
 ///
 /// The VAD pads both sides of a pause, so segments around a short pause touch

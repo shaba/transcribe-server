@@ -272,10 +272,10 @@ pub trait SttEngine: Send + Sync {
     /// on non-empty audio when [`SttEngine::has_vad`] is true.
     fn speech_ranges(
         &self,
-        _pcm: &[f32],
+        pcm: &[f32],
         _cancel: &CancelFlag,
     ) -> Result<Vec<Range<usize>>, EngineError> {
-        Ok(Vec::new())
+        Ok(std::iter::once(0..pcm.len()).collect())
     }
 
     /// Start a native incremental stream when the loaded model implements one.

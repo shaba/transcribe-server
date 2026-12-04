@@ -9,7 +9,7 @@ use tokio::sync::OwnedSemaphorePermit;
 
 use crate::api::error::ApiError;
 use crate::audio::samples_to_sec;
-use crate::chunk::{MIN_SPEECH_REGIONS, join_speech, window_samples};
+use crate::chunk::{join_speech, window_samples};
 use crate::engine::cancel::CancelOnDrop;
 use crate::engine::{CancelFlag, EngineError, TranscribeOptions, Transcript};
 use crate::server::AppState;
@@ -52,8 +52,9 @@ pub(crate) async fn speech_regions(
     .map_err(|e| ApiError::internal(format!("speech detection task failed: {e}")))?
     .map_err(engine_error)?;
     guard.disarm();
+    // At most two regions per chunk the plain path would have made.
     let chunks = len.div_ceil(window_samples(max_sec));
-    Ok(join_speech(segments, chunks.max(MIN_SPEECH_REGIONS)))
+    Ok(join_speech(segments, 2 * chunks))
 }
 
 /// Transcribe pcm[range]: acquire a semaphore permit (bounded wait),

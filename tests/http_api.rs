@@ -858,5 +858,72 @@ async fn short_utterances_in_a_long_file_do_not_multiply_engine_calls() {
     let form = transcription_form(wav_16k_mono(60.0), "a.wav");
     let json = json_body(post_transcription(&base, form, None).await).await;
     let calls = json["text"].as_str().expect("text").split(' ').count();
-    assert!(calls <= 11, "{calls} engine calls for 60 s of audio");
+    assert!(calls <= 9, "{calls} engine calls for 60 s of audio");
+}
+
+/// The VAD pass holds an engine slot, so a client that hangs up has to stop it.
+struct SlowVad {
+    cancelled: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl SttEngine for SlowVad {
+    fn transcribe(
+        &self,
+        _pcm: &[f32],
+        _options: &TranscribeOptions,
+        _cancel: &CancelFlag,
+    ) -> Result<Transcript, EngineError> {
+        panic!("the VAD pass was cancelled, so nothing may be transcribed")
+    }
+
+    fn models(&self) -> Vec<ModelInfo> {
+        vec![common::model("slow-vad")]
+    }
+
+    fn backend(&self) -> String {
+        "slow-vad".to_string()
+    }
+
+    fn has_vad(&self) -> bool {
+        true
+    }
+
+    fn speech_ranges(
+        &self,
+        _pcm: &[f32],
+        cancel: &CancelFlag,
+    ) -> Result<Vec<std::ops::Range<usize>>, EngineError> {
+        for _ in 0..1_000 {
+            if cancel.is_cancelled() {
+                self.cancelled
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                return Err(EngineError::Cancelled);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        Ok(Vec::new())
+    }
+}
+
+#[tokio::test]
+async fn a_dropped_connection_cancels_the_vad_pass() {
+    let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let engine = Arc::new(SlowVad {
+        cancelled: Arc::clone(&cancelled),
+    });
+    let base = spawn_app(engine, auth_keys(&[])).await;
+    let resp = reqwest::Client::new()
+        .post(format!("{base}/v1/audio/transcriptions"))
+        .timeout(std::time::Duration::from_millis(300))
+        .multipart(transcription_form(wav_16k_mono(0.1), "a.wav"))
+        .send()
+        .await;
+    assert!(resp.is_err(), "the client was supposed to give up first");
+    for _ in 0..200 {
+        if cancelled.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("the VAD pass kept going after the client hung up");
 }
