@@ -90,7 +90,7 @@ async fn handle(mut socket: WebSocket, state: AppState) {
 }
 
 /// PCM16LE bytes -> f32 samples, rejecting a dangling byte.
-fn pcm16_le(bytes: &[u8]) -> Result<Vec<f32>, String> {
+pub(super) fn pcm16_le(bytes: &[u8]) -> Result<Vec<f32>, String> {
     if !bytes.len().is_multiple_of(2) {
         return Err("odd-length binary frame: expected whole PCM16LE samples".to_string());
     }
@@ -609,10 +609,10 @@ const START_TIMEOUT: Duration = Duration::from_secs(30);
 const STABLE_AGREEMENT: usize = 2;
 
 /// How long an established stream may stay silent before it is closed.
-const READ_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+pub(super) const READ_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Largest WebSocket frame/message accepted, in bytes.
-const MAX_WS_FRAME: usize = 4 * 1024 * 1024;
+pub(super) const MAX_WS_FRAME: usize = 4 * 1024 * 1024;
 
 /// First phase: only a start command (or ping/pong) is acceptable.
 async fn wait_for_start(socket: &mut WebSocket) -> Result<Start, SessionEnd> {

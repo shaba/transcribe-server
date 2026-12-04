@@ -8,7 +8,7 @@ use axum::extract::DefaultBodyLimit;
 use axum::routing::{get, post};
 use tower_http::timeout::RequestBodyDeadlineLayer;
 
-use crate::api::{health, models, stream, transcriptions};
+use crate::api::{health, models, realtime, stream, transcriptions};
 use crate::auth::AuthKeys;
 use crate::config::Config;
 use crate::engine::{ModelInfo, SttEngine};
@@ -133,6 +133,7 @@ pub fn build_router(state: AppState, keys: AuthKeys) -> Router {
         post(transcriptions::transcribe),
         post(transcriptions::translate),
         get(stream::stream),
+        get(realtime::realtime),
         keys,
     );
     common_layers(

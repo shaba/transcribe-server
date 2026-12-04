@@ -531,6 +531,17 @@ minutes: its thread and both buffers stay alive until the codec returns
 (bounded by the decode pool), and further uploads are refused with 503 once
 that pool is full. Raise the limit only together with the RAM to back it.
 
+### WS /v1/realtime
+
+Transcription over the OpenAI Realtime API, for clients that record from a
+microphone. `?model=` picks the model. Send `input_audio_buffer.append` events
+with base64 PCM16 (16 kHz mono) and `input_audio_buffer.commit` when the speaker
+is done; the text arrives as
+`conversation.item.input_audio_transcription.completed`.
+
+The server does not detect the end of speech itself, and it has nothing to
+answer with: `response.create` is ignored.
+
 ### WS /v1/audio/stream
 
 Streaming transcription over WebSocket. Control frames are JSON text:

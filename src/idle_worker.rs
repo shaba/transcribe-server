@@ -18,6 +18,7 @@ use tokio::sync::watch;
 use transcribe_server::api::{
     error::ApiError,
     models::{alias_object, list_models},
+    realtime::{Params, realtime_with_guard},
     stream::stream_with_guard,
     transcriptions,
 };
@@ -406,6 +407,7 @@ async fn serve(
         post(infer_transcribe),
         post(infer_translate),
         get(stream),
+        get(realtime),
         keys,
     );
     let router = common_layers(
@@ -487,4 +489,12 @@ async fn infer_translate(State(w): State<Arc<Worker>>, req: Request) -> Result<R
 async fn stream(State(w): State<Arc<Worker>>, ws: WebSocketUpgrade) -> Result<Response, ApiError> {
     let (s, lease) = w.acquire().await?;
     Ok(stream_with_guard(s, ws, lease))
+}
+async fn realtime(
+    State(w): State<Arc<Worker>>,
+    Query(params): Query<Params>,
+    ws: WebSocketUpgrade,
+) -> Result<Response, ApiError> {
+    let (s, lease) = w.acquire().await?;
+    Ok(realtime_with_guard(s, params, ws, lease))
 }
