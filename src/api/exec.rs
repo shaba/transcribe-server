@@ -9,7 +9,7 @@ use tokio::sync::OwnedSemaphorePermit;
 
 use crate::api::error::ApiError;
 use crate::audio::samples_to_sec;
-use crate::chunk::join_speech;
+use crate::chunk::{MIN_SPEECH_REGIONS, join_speech, window_samples};
 use crate::engine::cancel::CancelOnDrop;
 use crate::engine::{CancelFlag, EngineError, TranscribeOptions, Transcript};
 use crate::server::AppState;
@@ -26,27 +26,34 @@ async fn engine_slot(state: &AppState) -> Result<OwnedSemaphorePermit, ApiError>
 
 /// The parts of `pcm` worth transcribing: all of it without a VAD model, else
 /// the regions that contain speech, so silence and noise never reach the
-/// model. Waits for an engine slot like any other engine call.
+/// model. Waits for an engine slot like any other engine call, and is
+/// cancelled when the caller goes away.
+///
+/// `max_sec` is the chunk length, which bounds the number of regions.
 pub(crate) async fn speech_regions(
     state: &AppState,
     pcm: Arc<Vec<f32>>,
+    max_sec: f32,
 ) -> Result<Vec<Range<usize>>, ApiError> {
     let len = pcm.len();
-    let everything = || std::iter::once(0..len).collect();
-    if state.cfg.vad_model.is_none() {
-        return Ok(everything());
+    if len == 0 || !state.engine.has_vad() {
+        return Ok(std::iter::once(0..len).collect());
     }
     let permit = engine_slot(state).await?;
     let engine = Arc::clone(&state.engine);
+    let cancel = CancelFlag::new();
+    let guard = CancelOnDrop::new(cancel.clone());
     let segments = tokio::task::spawn_blocking(move || {
-        let segments = engine.speech_ranges(&pcm);
+        let segments = engine.speech_ranges(&pcm, &cancel);
         drop(permit);
         segments
     })
     .await
     .map_err(|e| ApiError::internal(format!("speech detection task failed: {e}")))?
     .map_err(engine_error)?;
-    Ok(segments.map_or_else(everything, join_speech))
+    guard.disarm();
+    let chunks = len.div_ceil(window_samples(max_sec));
+    Ok(join_speech(segments, chunks.max(MIN_SPEECH_REGIONS)))
 }
 
 /// Transcribe pcm[range]: acquire a semaphore permit (bounded wait),

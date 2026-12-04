@@ -304,7 +304,7 @@ async fn transcribe_chunks(
     // Shared so per-chunk blocking tasks borrow ranges without copying PCM.
     let pcm = Arc::new(pcm.to_vec());
     let mut chunks: Vec<Chunk> = Vec::new();
-    for region in speech_regions(state, Arc::clone(&pcm)).await? {
+    for region in speech_regions(state, Arc::clone(&pcm), max_sec).await? {
         for range in chunk_ranges(&pcm[region.clone()], max_sec, state.cfg.vad_threshold) {
             let range = region.start + range.start..region.start + range.end;
             let span = samples_to_sec(range.start)..samples_to_sec(range.end);

@@ -799,17 +799,22 @@ impl SttEngine for WithVad {
         "vad".to_string()
     }
 
+    fn has_vad(&self) -> bool {
+        true
+    }
+
     fn speech_ranges(
         &self,
-        _pcm: &[f32],
-    ) -> Result<Option<Vec<std::ops::Range<usize>>>, EngineError> {
-        Ok(Some(self.speech.clone()))
+        pcm: &[f32],
+        _cancel: &CancelFlag,
+    ) -> Result<Vec<std::ops::Range<usize>>, EngineError> {
+        assert!(!pcm.is_empty(), "a VAD session rejects empty audio");
+        Ok(self.speech.clone())
     }
 }
 
 async fn spawn_with_vad(speech: Vec<std::ops::Range<usize>>) -> String {
-    let cfg = cfg(&["--vad-model", "unused.bin"]);
-    spawn_app_with_cfg(Arc::new(WithVad { speech }), auth_keys(&[]), cfg).await
+    spawn_app(Arc::new(WithVad { speech }), auth_keys(&[])).await
 }
 
 #[tokio::test]
@@ -833,4 +838,25 @@ async fn audio_without_speech_returns_an_empty_text() {
     let resp = post_transcription(&base, form, None).await;
     assert_eq!(resp.status(), 200);
     assert_eq!(json_body(resp).await["text"], "");
+}
+
+#[tokio::test]
+async fn empty_audio_returns_an_empty_text_with_a_vad_model() {
+    let base = spawn_with_vad(Vec::new()).await;
+    let form = transcription_form(wav_16k_mono(0.0), "a.wav");
+    let resp = post_transcription(&base, form, None).await;
+    assert_eq!(resp.status(), 200);
+    assert_eq!(json_body(resp).await["text"], "");
+}
+
+/// Every region is at least one engine call, so a long file full of short
+/// utterances must not turn into a call per utterance.
+#[tokio::test]
+async fn short_utterances_in_a_long_file_do_not_multiply_engine_calls() {
+    let speech = (0..60).map(|s| s * 16_000..s * 16_000 + 4_000).collect();
+    let base = spawn_with_vad(speech).await;
+    let form = transcription_form(wav_16k_mono(60.0), "a.wav");
+    let json = json_body(post_transcription(&base, form, None).await).await;
+    let calls = json["text"].as_str().expect("text").split(' ').count();
+    assert!(calls <= 11, "{calls} engine calls for 60 s of audio");
 }

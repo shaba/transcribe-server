@@ -153,7 +153,9 @@ fn build_engine(cfg: &Config) -> Result<Arc<dyn SttEngine>, String> {
                     )
                     .map_err(|e| e.to_string())?;
                 if let Some(path) = &cfg.vad_model {
-                    engine.load_vad(path).map_err(|e| e.to_string())?;
+                    engine
+                        .load_vad(path, cfg.no_mmap)
+                        .map_err(|e| e.to_string())?;
                 }
                 Ok(Arc::new(engine))
             }

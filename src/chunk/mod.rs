@@ -90,9 +90,16 @@ pub fn chunk_ranges(pcm: &[f32], max_sec: f32, vad_threshold: f32) -> Vec<Range<
     ranges
 }
 
-/// Join speech segments (sorted by time) that touch. The VAD pads both sides of
-/// a pause, so short pauses close up and only long ones split the speech.
-pub fn join_speech(segments: Vec<Range<usize>>) -> Vec<Range<usize>> {
+/// Fewest regions [`join_speech`] is ever asked to merge down to.
+pub const MIN_SPEECH_REGIONS: usize = 8;
+
+/// Join speech segments (sorted by time) into at most `max` regions.
+///
+/// The VAD pads both sides of a pause, so segments around a short pause touch
+/// and always join. If more than `max` regions are left, those separated by
+/// the shortest pauses join too: every region costs at least one engine call,
+/// and the audio length has to bound them.
+pub fn join_speech(segments: Vec<Range<usize>>, max: usize) -> Vec<Range<usize>> {
     let mut regions: Vec<Range<usize>> = Vec::with_capacity(segments.len());
     for segment in segments {
         match regions.last_mut() {
@@ -102,7 +109,26 @@ pub fn join_speech(segments: Vec<Range<usize>>) -> Vec<Range<usize>> {
             _ => regions.push(segment),
         }
     }
-    regions
+    let excess = regions.len().saturating_sub(max.max(1));
+    if excess == 0 {
+        return regions;
+    }
+    let mut pauses: Vec<(usize, usize)> = (1..regions.len())
+        .map(|i| (regions[i].start - regions[i - 1].end, i))
+        .collect();
+    pauses.sort_unstable();
+    let mut joined = vec![false; regions.len()];
+    for (_, i) in &pauses[..excess] {
+        joined[*i] = true;
+    }
+    let mut merged: Vec<Range<usize>> = Vec::with_capacity(regions.len() - excess);
+    for (region, join) in regions.into_iter().zip(joined) {
+        match merged.last_mut() {
+            Some(last) if join => last.end = region.end,
+            _ => merged.push(region),
+        }
+    }
+    merged
 }
 
 #[cfg(test)]
@@ -114,9 +140,19 @@ mod tests {
 
     #[test]
     fn join_speech_joins_touching_segments_only() {
-        let joined = join_speech(vec![0..SR, SR..3 * SR, 10 * SR..11 * SR]);
+        let joined = join_speech(vec![0..SR, SR..3 * SR, 10 * SR..11 * SR], 8);
         assert_eq!(joined, vec![0..3 * SR, 10 * SR..11 * SR]);
-        assert!(join_speech(Vec::new()).is_empty());
+        assert!(join_speech(Vec::new(), 8).is_empty());
+    }
+
+    #[test]
+    fn join_speech_merges_the_shortest_pauses_down_to_the_limit() {
+        let segments = vec![0..10, 5000..5010, 5900..5910, 20_000..20_010];
+        assert_eq!(
+            join_speech(segments, 2),
+            vec![0..5910, 20_000..20_010],
+            "the pauses of 890 and 4990 samples are the shortest"
+        );
     }
 
     /// Sine at 440 Hz with amplitude 0.5: mean(|x|) ~= 0.318, well above THRESHOLD.

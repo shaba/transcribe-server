@@ -125,17 +125,18 @@ impl TranscribeCppEngine {
     /// Load a VAD model, which makes `speech_ranges` report where the speech
     /// is. It runs on the CPU: the model is tiny, and a GPU would only be
     /// taken away from transcription.
-    pub fn load_vad(&mut self, path: &Path) -> Result<(), EngineError> {
+    pub fn load_vad(&mut self, path: &Path, no_mmap: bool) -> Result<(), EngineError> {
+        Self::init_backends()?;
         let failed = |e: transcribe_cpp::Error| {
             EngineError::Failed(format!("loading VAD model from {}: {e}", path.display()))
         };
         let options = ModelOptions {
             backend: Backend::Cpu,
+            no_mmap,
             ..ModelOptions::default()
         };
         let model = Model::load_with(path, &options).map_err(failed)?;
-        let session = model.vad_session().map_err(failed)?;
-        self.vad = Some(Mutex::new(session));
+        self.vad = Some(Mutex::new(model.vad_session().map_err(failed)?));
         Ok(())
     }
 
@@ -693,25 +694,37 @@ impl SttEngine for TranscribeCppEngine {
             .map_err(|e| map_cpp_error(&entry.info.id, e))
     }
 
-    fn speech_ranges(&self, pcm: &[f32]) -> Result<Option<Vec<Range<usize>>>, EngineError> {
+    fn has_vad(&self) -> bool {
+        self.vad.is_some()
+    }
+
+    fn speech_ranges(
+        &self,
+        pcm: &[f32],
+        cancel: &CancelFlag,
+    ) -> Result<Vec<Range<usize>>, EngineError> {
         let Some(vad) = &self.vad else {
-            return Ok(None);
+            return Ok(Vec::new());
         };
         let options = VadOptions {
             speech_pad_ms: SPEECH_PAD_MS,
             ..VadOptions::default()
         };
-        let result = crate::lock_unpoisoned(vad)
-            .run(pcm, &options)
-            .map_err(|e| map_cpp_error("vad", e))?;
+        let mut session = crate::lock_unpoisoned(vad);
+        // Same abort path as `transcribe`.
+        let token = transcribe_cpp::CancelToken::new();
+        session.set_cancel_token(&token);
+        let guard = cancel.on_cancel(Arc::new(move || token.cancel()));
+        let result = session.run(pcm, &options);
+        drop(guard);
+        session.clear_cancel_token();
+        let result = result.map_err(|e| map_cpp_error("vad", e))?;
         let sample = |s: i64| usize::try_from(s).unwrap_or(0).min(pcm.len());
-        Ok(Some(
-            result
-                .segments
-                .iter()
-                .map(|s| sample(s.start_sample)..sample(s.end_sample))
-                .collect(),
-        ))
+        Ok(result
+            .segments
+            .iter()
+            .map(|s| sample(s.start_sample)..sample(s.end_sample))
+            .collect())
     }
 
     fn start_stream(

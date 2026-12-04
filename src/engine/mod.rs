@@ -263,10 +263,19 @@ pub trait SttEngine: Send + Sync {
     }
     fn backend(&self) -> String; // "fake" | "cpu" | "cuda" | ...
 
-    /// Sample ranges of `pcm` that contain speech, in time order. `Ok(None)`
-    /// means no VAD model is loaded, so all of the audio is transcribed.
-    fn speech_ranges(&self, _pcm: &[f32]) -> Result<Option<Vec<Range<usize>>>, EngineError> {
-        Ok(None)
+    /// Whether a VAD model is loaded. Without one all audio is transcribed.
+    fn has_vad(&self) -> bool {
+        false
+    }
+
+    /// Sample ranges of `pcm` that contain speech, in time order. Only called
+    /// on non-empty audio when [`SttEngine::has_vad`] is true.
+    fn speech_ranges(
+        &self,
+        _pcm: &[f32],
+        _cancel: &CancelFlag,
+    ) -> Result<Vec<Range<usize>>, EngineError> {
+        Ok(Vec::new())
     }
 
     /// Start a native incremental stream when the loaded model implements one.
