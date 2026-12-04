@@ -775,3 +775,62 @@ async fn an_abandoned_run_keeps_its_engine_slot_until_it_stops() {
         "--parallel 1 let two runs overlap"
     );
 }
+
+/// An engine with a VAD model that found `speech`.
+struct WithVad {
+    speech: Vec<std::ops::Range<usize>>,
+}
+
+impl SttEngine for WithVad {
+    fn transcribe(
+        &self,
+        pcm: &[f32],
+        _options: &TranscribeOptions,
+        _cancel: &CancelFlag,
+    ) -> Result<Transcript, EngineError> {
+        Ok(Transcript::text_only(pcm.len().to_string()))
+    }
+
+    fn models(&self) -> Vec<ModelInfo> {
+        vec![common::model("vad")]
+    }
+
+    fn backend(&self) -> String {
+        "vad".to_string()
+    }
+
+    fn speech_ranges(
+        &self,
+        _pcm: &[f32],
+    ) -> Result<Option<Vec<std::ops::Range<usize>>>, EngineError> {
+        Ok(Some(self.speech.clone()))
+    }
+}
+
+async fn spawn_with_vad(speech: Vec<std::ops::Range<usize>>) -> String {
+    let cfg = cfg(&["--vad-model", "unused.bin"]);
+    spawn_app_with_cfg(Arc::new(WithVad { speech }), auth_keys(&[]), cfg).await
+}
+
+#[tokio::test]
+async fn only_speech_reaches_the_model_when_a_vad_model_is_loaded() {
+    let speech = vec![16_000..32_000, 128_000..144_000];
+    let base = spawn_with_vad(speech).await;
+    let form = transcription_form(wav_16k_mono(10.0), "a.wav");
+    let resp = post_transcription(&base, form, None).await;
+    assert_eq!(json_body(resp).await["text"], "16000 16000");
+
+    let form =
+        transcription_form(wav_16k_mono(10.0), "a.wav").text("response_format", "verbose_json");
+    let json = json_body(post_transcription(&base, form, None).await).await;
+    assert_eq!(json["segments"][1]["start"], 8.0, "{json}");
+}
+
+#[tokio::test]
+async fn audio_without_speech_returns_an_empty_text() {
+    let base = spawn_with_vad(Vec::new()).await;
+    let form = transcription_form(wav_16k_mono(2.0), "a.wav");
+    let resp = post_transcription(&base, form, None).await;
+    assert_eq!(resp.status(), 200);
+    assert_eq!(json_body(resp).await["text"], "");
+}

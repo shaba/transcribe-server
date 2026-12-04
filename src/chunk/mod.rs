@@ -90,12 +90,34 @@ pub fn chunk_ranges(pcm: &[f32], max_sec: f32, vad_threshold: f32) -> Vec<Range<
     ranges
 }
 
+/// Join speech segments (sorted by time) that touch. The VAD pads both sides of
+/// a pause, so short pauses close up and only long ones split the speech.
+pub fn join_speech(segments: Vec<Range<usize>>) -> Vec<Range<usize>> {
+    let mut regions: Vec<Range<usize>> = Vec::with_capacity(segments.len());
+    for segment in segments {
+        match regions.last_mut() {
+            Some(last) if segment.start <= last.end + FRAME_LEN => {
+                last.end = last.end.max(segment.end);
+            }
+            _ => regions.push(segment),
+        }
+    }
+    regions
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     const SR: usize = 16000;
     const THRESHOLD: f32 = 0.01;
+
+    #[test]
+    fn join_speech_joins_touching_segments_only() {
+        let joined = join_speech(vec![0..SR, SR..3 * SR, 10 * SR..11 * SR]);
+        assert_eq!(joined, vec![0..3 * SR, 10 * SR..11 * SR]);
+        assert!(join_speech(Vec::new()).is_empty());
+    }
 
     /// Sine at 440 Hz with amplitude 0.5: mean(|x|) ~= 0.318, well above THRESHOLD.
     fn sine(seconds: f32) -> Vec<f32> {

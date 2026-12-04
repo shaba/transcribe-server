@@ -21,12 +21,14 @@
 //! Logging: `init_logging` redirects the library's own stderr sink into
 //! `tracing`; `main` calls it once at startup.
 
+use std::ops::Range;
+use std::path::Path;
 use std::sync::{Arc, Mutex, mpsc};
 
 use transcribe_cpp::Task as CppTask;
 use transcribe_cpp::{
     Backend, Device, DeviceType, Feature, Itn, Model, ModelOptions, Pnc, RunOptions, Session,
-    SessionOptions, StreamOptions, init_backends_default,
+    SessionOptions, StreamOptions, VadOptions, VadSession, init_backends_default,
 };
 
 use crate::config::ModelSpec;
@@ -60,7 +62,13 @@ pub struct LoadOptions {
 pub struct TranscribeCppEngine {
     models: Vec<LoadedModel>,
     session_options: SessionOptions,
+    vad: Option<Mutex<VadSession>>,
 }
+
+/// Padding around each speech segment. With less, the model loses the pauses
+/// around the speech and its text changes. Pauses shorter than two of these
+/// stay in the audio.
+const SPEECH_PAD_MS: i32 = 1000;
 
 impl TranscribeCppEngine {
     pub fn load(specs: &[ModelSpec], options: LoadOptions) -> Result<Self, EngineError> {
@@ -110,7 +118,25 @@ impl TranscribeCppEngine {
         Ok(TranscribeCppEngine {
             models,
             session_options,
+            vad: None,
         })
+    }
+
+    /// Load a VAD model, which makes `speech_ranges` report where the speech
+    /// is. It runs on the CPU: the model is tiny, and a GPU would only be
+    /// taken away from transcription.
+    pub fn load_vad(&mut self, path: &Path) -> Result<(), EngineError> {
+        let failed = |e: transcribe_cpp::Error| {
+            EngineError::Failed(format!("loading VAD model from {}: {e}", path.display()))
+        };
+        let options = ModelOptions {
+            backend: Backend::Cpu,
+            ..ModelOptions::default()
+        };
+        let model = Model::load_with(path, &options).map_err(failed)?;
+        let session = model.vad_session().map_err(failed)?;
+        self.vad = Some(Mutex::new(session));
+        Ok(())
     }
 
     /// Register the ggml backend modules, once per process, before any model
@@ -665,6 +691,27 @@ impl SttEngine for TranscribeCppEngine {
         result
             .map(convert)
             .map_err(|e| map_cpp_error(&entry.info.id, e))
+    }
+
+    fn speech_ranges(&self, pcm: &[f32]) -> Result<Option<Vec<Range<usize>>>, EngineError> {
+        let Some(vad) = &self.vad else {
+            return Ok(None);
+        };
+        let options = VadOptions {
+            speech_pad_ms: SPEECH_PAD_MS,
+            ..VadOptions::default()
+        };
+        let result = crate::lock_unpoisoned(vad)
+            .run(pcm, &options)
+            .map_err(|e| map_cpp_error("vad", e))?;
+        let sample = |s: i64| usize::try_from(s).unwrap_or(0).min(pcm.len());
+        Ok(Some(
+            result
+                .segments
+                .iter()
+                .map(|s| sample(s.start_sample)..sample(s.end_sample))
+                .collect(),
+        ))
     }
 
     fn start_stream(
