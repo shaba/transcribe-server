@@ -775,3 +775,155 @@ async fn an_abandoned_run_keeps_its_engine_slot_until_it_stops() {
         "--parallel 1 let two runs overlap"
     );
 }
+
+/// An engine with a VAD model that found `speech`.
+struct WithVad {
+    speech: Vec<std::ops::Range<usize>>,
+}
+
+impl SttEngine for WithVad {
+    fn transcribe(
+        &self,
+        pcm: &[f32],
+        _options: &TranscribeOptions,
+        _cancel: &CancelFlag,
+    ) -> Result<Transcript, EngineError> {
+        Ok(Transcript::text_only(pcm.len().to_string()))
+    }
+
+    fn models(&self) -> Vec<ModelInfo> {
+        vec![common::model("vad")]
+    }
+
+    fn backend(&self) -> String {
+        "vad".to_string()
+    }
+
+    fn has_vad(&self) -> bool {
+        true
+    }
+
+    fn speech_ranges(
+        &self,
+        pcm: &[f32],
+        _cancel: &CancelFlag,
+    ) -> Result<Vec<std::ops::Range<usize>>, EngineError> {
+        assert!(!pcm.is_empty(), "a VAD session rejects empty audio");
+        Ok(self.speech.clone())
+    }
+}
+
+async fn spawn_with_vad(speech: Vec<std::ops::Range<usize>>) -> String {
+    spawn_app(Arc::new(WithVad { speech }), auth_keys(&[])).await
+}
+
+#[tokio::test]
+async fn only_speech_reaches_the_model_when_a_vad_model_is_loaded() {
+    let speech = vec![16_000..32_000, 128_000..144_000];
+    let base = spawn_with_vad(speech).await;
+    let form = transcription_form(wav_16k_mono(10.0), "a.wav");
+    let resp = post_transcription(&base, form, None).await;
+    assert_eq!(json_body(resp).await["text"], "16000 16000");
+
+    let form =
+        transcription_form(wav_16k_mono(10.0), "a.wav").text("response_format", "verbose_json");
+    let json = json_body(post_transcription(&base, form, None).await).await;
+    assert_eq!(json["segments"][1]["start"], 8.0, "{json}");
+}
+
+#[tokio::test]
+async fn audio_without_speech_returns_an_empty_text() {
+    let base = spawn_with_vad(Vec::new()).await;
+    let form = transcription_form(wav_16k_mono(2.0), "a.wav");
+    let resp = post_transcription(&base, form, None).await;
+    assert_eq!(resp.status(), 200);
+    assert_eq!(json_body(resp).await["text"], "");
+}
+
+#[tokio::test]
+async fn empty_audio_returns_an_empty_text_with_a_vad_model() {
+    let base = spawn_with_vad(Vec::new()).await;
+    let form = transcription_form(wav_16k_mono(0.0), "a.wav");
+    let resp = post_transcription(&base, form, None).await;
+    assert_eq!(resp.status(), 200);
+    assert_eq!(json_body(resp).await["text"], "");
+}
+
+/// Every region is at least one engine call, so a long file full of short
+/// utterances must not turn into a call per utterance.
+#[tokio::test]
+async fn short_utterances_in_a_long_file_do_not_multiply_engine_calls() {
+    let speech = (0..60).map(|s| s * 16_000..s * 16_000 + 4_000).collect();
+    let base = spawn_with_vad(speech).await;
+    let form = transcription_form(wav_16k_mono(60.0), "a.wav");
+    let json = json_body(post_transcription(&base, form, None).await).await;
+    let calls = json["text"].as_str().expect("text").split(' ').count();
+    assert!(calls <= 9, "{calls} engine calls for 60 s of audio");
+}
+
+/// The VAD pass holds an engine slot, so a client that hangs up has to stop it.
+struct SlowVad {
+    cancelled: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl SttEngine for SlowVad {
+    fn transcribe(
+        &self,
+        _pcm: &[f32],
+        _options: &TranscribeOptions,
+        _cancel: &CancelFlag,
+    ) -> Result<Transcript, EngineError> {
+        panic!("the VAD pass was cancelled, so nothing may be transcribed")
+    }
+
+    fn models(&self) -> Vec<ModelInfo> {
+        vec![common::model("slow-vad")]
+    }
+
+    fn backend(&self) -> String {
+        "slow-vad".to_string()
+    }
+
+    fn has_vad(&self) -> bool {
+        true
+    }
+
+    fn speech_ranges(
+        &self,
+        _pcm: &[f32],
+        cancel: &CancelFlag,
+    ) -> Result<Vec<std::ops::Range<usize>>, EngineError> {
+        for _ in 0..1_000 {
+            if cancel.is_cancelled() {
+                self.cancelled
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                return Err(EngineError::Cancelled);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        Ok(Vec::new())
+    }
+}
+
+#[tokio::test]
+async fn a_dropped_connection_cancels_the_vad_pass() {
+    let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let engine = Arc::new(SlowVad {
+        cancelled: Arc::clone(&cancelled),
+    });
+    let base = spawn_app(engine, auth_keys(&[])).await;
+    let resp = reqwest::Client::new()
+        .post(format!("{base}/v1/audio/transcriptions"))
+        .timeout(std::time::Duration::from_millis(300))
+        .multipart(transcription_form(wav_16k_mono(0.1), "a.wav"))
+        .send()
+        .await;
+    assert!(resp.is_err(), "the client was supposed to give up first");
+    for _ in 0..200 {
+        if cancelled.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("the VAD pass kept going after the client hung up");
+}

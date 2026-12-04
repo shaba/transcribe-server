@@ -303,6 +303,7 @@ Every flag can also be set through its environment variable (flag wins).
 | `--stream-window-sec` | `TRANSCRIBE_STREAM_WINDOW_SEC` | `5` | Commit window in seconds for WebSocket streaming; capped by `--chunk-max-sec` |
 | `--stream-hop-sec` | `TRANSCRIBE_STREAM_HOP_SEC` | `1` | Interval between tentative WebSocket hypotheses |
 | `--vad-threshold` | `TRANSCRIBE_VAD_THRESHOLD` | `0.01` | Energy VAD threshold for chunk splitting |
+| `--vad-model` | `TRANSCRIBE_VAD_MODEL` | (none) | Silero VAD model (GGUF or whisper.cpp `.bin`); see [Skipping silence](#skipping-silence) |
 | `--max-upload-mb` | `TRANSCRIBE_MAX_UPLOAD_MB` | `256` | Max upload size in megabytes ([why 256](#upload-size-and-memory)) |
 | `--pnc` | `TRANSCRIBE_PNC` | model default | Punctuation and capitalization: `on` or `off` |
 | `--itn` | `TRANSCRIBE_ITN` | model default | Inverse text normalization ("twenty five" -> "25"): `on` or `off` |
@@ -474,6 +475,14 @@ curl -s -H "Authorization: Bearer secret" \
   http://127.0.0.1:8010/v1/audio/transcriptions
 # plain text transcript
 ```
+
+#### Skipping silence
+
+Some models write words that nobody said when they are given noise or a long
+pause. With `--vad-model`, only the parts of an upload that contain speech are
+transcribed, and an upload without speech returns an empty text. Pauses of up
+to 2 s stay in, and times in `verbose_json` still count from the start of the
+file. WebSocket streaming does not use the VAD model.
 
 #### `response_format=verbose_json`
 

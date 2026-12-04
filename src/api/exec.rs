@@ -5,14 +5,57 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
 
+use tokio::sync::OwnedSemaphorePermit;
+
 use crate::api::error::ApiError;
 use crate::audio::samples_to_sec;
+use crate::chunk::{join_speech, window_samples};
 use crate::engine::cancel::CancelOnDrop;
 use crate::engine::{CancelFlag, EngineError, TranscribeOptions, Transcript};
 use crate::server::AppState;
 
 /// How long a request may wait for a free engine slot before 503.
 const QUEUE_TIMEOUT: Duration = Duration::from_secs(60);
+
+async fn engine_slot(state: &AppState) -> Result<OwnedSemaphorePermit, ApiError> {
+    tokio::time::timeout(QUEUE_TIMEOUT, Arc::clone(&state.sem).acquire_owned())
+        .await
+        .map_err(|_| ApiError::busy())?
+        .map_err(|e| ApiError::internal(format!("semaphore closed: {e}")))
+}
+
+/// The parts of `pcm` worth transcribing: all of it without a VAD model, else
+/// the regions that contain speech, so silence and noise never reach the
+/// model. Waits for an engine slot like any other engine call, and is
+/// cancelled when the caller goes away.
+///
+/// `max_sec` is the chunk length, which bounds the number of regions.
+pub(crate) async fn speech_regions(
+    state: &AppState,
+    pcm: Arc<Vec<f32>>,
+    max_sec: f32,
+) -> Result<Vec<Range<usize>>, ApiError> {
+    let len = pcm.len();
+    if len == 0 || !state.engine.has_vad() {
+        return Ok(std::iter::once(0..len).collect());
+    }
+    let permit = engine_slot(state).await?;
+    let engine = Arc::clone(&state.engine);
+    let cancel = CancelFlag::new();
+    let guard = CancelOnDrop::new(cancel.clone());
+    let segments = tokio::task::spawn_blocking(move || {
+        let segments = engine.speech_ranges(&pcm, &cancel);
+        drop(permit);
+        segments
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("speech detection task failed: {e}")))?
+    .map_err(engine_error)?;
+    guard.disarm();
+    // At most two regions per chunk the plain path would have made.
+    let chunks = len.div_ceil(window_samples(max_sec));
+    Ok(join_speech(segments, 2 * chunks))
+}
 
 /// Transcribe pcm[range]: acquire a semaphore permit (bounded wait),
 /// then call the engine via spawn_blocking. pcm and the options are shared so
@@ -37,10 +80,7 @@ pub(crate) async fn transcribe_range(
     // paid for is still winding down (and on a family that ignores the abort
     // callback, still running to the end). The next request would then walk
     // past --parallel and its bounded wait straight into the model's own lock.
-    let permit = tokio::time::timeout(QUEUE_TIMEOUT, Arc::clone(&state.sem).acquire_owned())
-        .await
-        .map_err(|_| ApiError::busy())?
-        .map_err(|e| ApiError::internal(format!("semaphore closed: {e}")))?;
+    let permit = engine_slot(state).await?;
     let engine = Arc::clone(&state.engine);
     // A blocking task runs to completion whatever the runtime does with the
     // future waiting on it, so a client that hangs up mid-request would keep a

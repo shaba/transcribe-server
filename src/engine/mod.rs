@@ -3,6 +3,8 @@ pub mod fake;
 #[cfg(feature = "engine-transcribe")]
 pub mod transcribe_cpp;
 
+use std::ops::Range;
+
 pub use cancel::CancelFlag;
 
 /// One update from a streaming decode.
@@ -260,6 +262,21 @@ pub trait SttEngine: Send + Sync {
             .or_else(|| models.first().cloned())
     }
     fn backend(&self) -> String; // "fake" | "cpu" | "cuda" | ...
+
+    /// Whether a VAD model is loaded. Without one all audio is transcribed.
+    fn has_vad(&self) -> bool {
+        false
+    }
+
+    /// Sample ranges of `pcm` that contain speech, in time order. Only called
+    /// on non-empty audio when [`SttEngine::has_vad`] is true.
+    fn speech_ranges(
+        &self,
+        pcm: &[f32],
+        _cancel: &CancelFlag,
+    ) -> Result<Vec<Range<usize>>, EngineError> {
+        Ok(std::iter::once(0..pcm.len()).collect())
+    }
 
     /// Start a native incremental stream when the loaded model implements one.
     /// `Ok(None)` means the caller should use its chunked fallback; that is

@@ -18,7 +18,7 @@ use axum::response::{IntoResponse, Response};
 use serde_json::json;
 
 use crate::api::error::ApiError;
-use crate::api::exec::transcribe_range;
+use crate::api::exec::{speech_regions, transcribe_range};
 use crate::api::verbose::{self, Chunk};
 use crate::audio::{AudioError, decode_to_pcm_16k, samples_to_sec};
 use crate::chunk::chunk_ranges;
@@ -300,19 +300,19 @@ pub(super) async fn transcribe_chunks(
     options: Arc<TranscribeOptions>,
     model_info: Option<&ModelInfo>,
 ) -> Result<Vec<Chunk>, ApiError> {
-    let ranges = chunk_ranges(
-        pcm,
-        state.chunk_max_sec_for_model(model_info),
-        state.cfg.vad_threshold,
-    );
+    let max_sec = state.chunk_max_sec_for_model(model_info);
     // Shared so per-chunk blocking tasks borrow ranges without copying PCM.
     let pcm = Arc::new(pcm.to_vec());
-    let mut chunks: Vec<Chunk> = Vec::with_capacity(ranges.len());
-    for range in ranges {
-        let span = samples_to_sec(range.start)..samples_to_sec(range.end);
-        let transcript =
-            transcribe_range(state, Arc::clone(&pcm), range, Arc::clone(&options), false).await?;
-        chunks.push(Chunk { span, transcript });
+    let mut chunks: Vec<Chunk> = Vec::new();
+    for region in speech_regions(state, Arc::clone(&pcm), max_sec).await? {
+        for range in chunk_ranges(&pcm[region.clone()], max_sec, state.cfg.vad_threshold) {
+            let range = region.start + range.start..region.start + range.end;
+            let span = samples_to_sec(range.start)..samples_to_sec(range.end);
+            let transcript =
+                transcribe_range(state, Arc::clone(&pcm), range, Arc::clone(&options), false)
+                    .await?;
+            chunks.push(Chunk { span, transcript });
+        }
     }
     Ok(chunks)
 }

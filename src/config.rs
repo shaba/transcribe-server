@@ -85,6 +85,10 @@ pub struct Config {
     #[arg(long, default_value_t = 0.01, env = "TRANSCRIBE_VAD_THRESHOLD")]
     pub vad_threshold: f32,
 
+    /// VAD model (Silero); audio without speech is then not transcribed
+    #[arg(long, env = "TRANSCRIBE_VAD_MODEL")]
+    pub vad_model: Option<PathBuf>,
+
     /// Max upload size in megabytes
     // 256 MB is ~2 h of 16 kHz mono 16-bit WAV (an hour is ~110 MB), which is
     // the bulkiest input a meeting recorder hands over; compressed containers
@@ -180,6 +184,7 @@ impl std::fmt::Debug for Config {
             .field("stream_window_sec", &self.stream_window_sec)
             .field("stream_hop_sec", &self.stream_hop_sec)
             .field("vad_threshold", &self.vad_threshold)
+            .field("vad_model", &self.vad_model)
             .field("max_upload_mb", &self.max_upload_mb)
             .field("pnc", &self.pnc)
             .field("itn", &self.itn)

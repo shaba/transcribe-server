@@ -141,16 +141,22 @@ fn build_engine(cfg: &Config) -> Result<Arc<dyn SttEngine>, String> {
                             .to_string(),
                     );
                 }
-                let engine = transcribe_server::engine::transcribe_cpp::TranscribeCppEngine::load(
-                    &cfg.model_specs(),
-                    transcribe_server::engine::transcribe_cpp::LoadOptions {
-                        no_gpu: cfg.no_gpu,
-                        threads: cfg.threads,
-                        device_index: cfg.device,
-                        no_mmap: cfg.no_mmap,
-                    },
-                )
-                .map_err(|e| e.to_string())?;
+                let mut engine =
+                    transcribe_server::engine::transcribe_cpp::TranscribeCppEngine::load(
+                        &cfg.model_specs(),
+                        transcribe_server::engine::transcribe_cpp::LoadOptions {
+                            no_gpu: cfg.no_gpu,
+                            threads: cfg.threads,
+                            device_index: cfg.device,
+                            no_mmap: cfg.no_mmap,
+                        },
+                    )
+                    .map_err(|e| e.to_string())?;
+                if let Some(path) = &cfg.vad_model {
+                    engine
+                        .load_vad(path, cfg.no_mmap)
+                        .map_err(|e| e.to_string())?;
+                }
                 Ok(Arc::new(engine))
             }
             #[cfg(not(feature = "engine-transcribe"))]
