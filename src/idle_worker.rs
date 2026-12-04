@@ -496,5 +496,5 @@ async fn realtime(
     ws: WebSocketUpgrade,
 ) -> Result<Response, ApiError> {
     let (s, lease) = w.acquire().await?;
-    Ok(realtime_with_guard(s, params, ws, lease))
+    realtime_with_guard(s, params, ws, lease)
 }

@@ -542,6 +542,9 @@ is done; the text arrives as
 The server does not detect the end of speech itself, and it has nothing to
 answer with: `response.create` is ignored.
 
+As many sessions run at once as `--parallel` allows, and at least two. One more
+is refused with 503.
+
 ### WS /v1/audio/stream
 
 Streaming transcription over WebSocket. Control frames are JSON text:
