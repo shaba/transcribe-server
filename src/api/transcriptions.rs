@@ -22,6 +22,7 @@ use crate::api::exec::{speech_regions, transcribe_range};
 use crate::api::verbose::{self, Chunk};
 use crate::audio::{AudioError, decode_to_pcm_16k, samples_to_sec};
 use crate::chunk::chunk_ranges;
+use crate::chunk::params::{VadMode, VadOverrides, VadParameters};
 use crate::config::toggle;
 use crate::engine::{ModelInfo, Task, TranscribeOptions};
 use crate::server::AppState;
@@ -66,6 +67,7 @@ struct RawParams {
     pnc: Option<String>,
     itn: Option<String>,
     target_language: Option<String>,
+    vad_fields: Vec<(String, String)>,
 }
 
 /// Validated request, with the resolved model and output format.
@@ -78,6 +80,8 @@ struct Params {
     itn: Option<bool>,
     target_language: Option<String>,
     model_info: Option<ModelInfo>,
+    vad_mode: VadMode,
+    vad_parameters: VadParameters,
 }
 
 async fn handle(state: AppState, multipart: Multipart, task: Task) -> Result<Response, ApiError> {
@@ -104,6 +108,8 @@ async fn handle(state: AppState, multipart: Multipart, task: Task) -> Result<Res
         &pcm,
         Arc::clone(&options),
         params.model_info.as_ref(),
+        params.vad_mode,
+        params.vad_parameters,
     )
     .await?;
     Ok(render(
@@ -131,6 +137,7 @@ async fn collect_params(mut multipart: Multipart, limit_mb: usize) -> Result<Raw
         pnc: None,
         itn: None,
         target_language: None,
+        vad_fields: Vec::new(),
     };
     while let Some(field) = multipart
         .next_field()
@@ -152,13 +159,65 @@ async fn collect_params(mut multipart: Multipart, limit_mb: usize) -> Result<Raw
             "target_language" => raw.target_language = Some(text_field(field, limit_mb).await?),
             "pnc" => raw.pnc = Some(text_field(field, limit_mb).await?),
             "itn" => raw.itn = Some(text_field(field, limit_mb).await?),
+            name if name == "vad" || name.starts_with("vad[") => {
+                raw.vad_fields
+                    .push((name.to_string(), text_field(field, limit_mb).await?));
+            }
             _ => {} // ignore unknown fields (temperature, prompt, ...)
         }
     }
     Ok(raw)
 }
 
-fn validate_params(raw: RawParams, task: Task, state: &AppState) -> Result<Params, ApiError> {
+fn resolve_vad(raw: &RawParams, state: &AppState) -> Result<(VadMode, VadParameters), ApiError> {
+    let mut overrides = VadOverrides::default();
+    let mut mode: Option<VadMode> = None;
+
+    for (name, value) in &raw.vad_fields {
+        if name == "vad" {
+            mode = Some(
+                VadMode::parse(value)
+                    .map_err(|e| ApiError::bad_request(format!("invalid vad field: {e}")))?,
+            );
+            continue;
+        }
+        let key = name
+            .strip_prefix("vad[")
+            .and_then(|name| name.strip_suffix(']'))
+            .ok_or_else(|| ApiError::bad_request(format!("invalid vad field: {name}")))?;
+        if key == "mode" {
+            mode = Some(
+                VadMode::parse(value)
+                    .map_err(|e| ApiError::bad_request(format!("invalid vad mode: {e}")))?,
+            );
+        } else {
+            overrides
+                .parse_field(key, value)
+                .map_err(|e| ApiError::bad_request(format!("invalid vad parameter: {e}")))?;
+        }
+    }
+
+    let resolved =
+        overrides
+            .apply(state.cfg.vad_parameters().map_err(|e| {
+                ApiError::bad_request(format!("invalid Silero VAD configuration: {e}"))
+            })?)
+            .map_err(|e| ApiError::bad_request(format!("invalid vad parameter: {e}")))?;
+    let resolved_mode = mode.unwrap_or(if state.engine.has_vad() {
+        VadMode::Silero
+    } else {
+        VadMode::Energy
+    });
+    if resolved_mode == VadMode::Silero && !state.engine.has_vad() {
+        return Err(ApiError::bad_request(
+            "Silero VAD is requested but no VAD model is loaded",
+        ));
+    }
+    Ok((resolved_mode, resolved))
+}
+
+fn validate_params(mut raw: RawParams, task: Task, state: &AppState) -> Result<Params, ApiError> {
+    let (vad_mode, vad_parameters) = resolve_vad(&raw, state)?;
     let pnc = parse_toggle_field("pnc", raw.pnc)?;
     let itn = parse_toggle_field("itn", raw.itn)?;
     let format = match raw.response_format.as_deref() {
@@ -173,6 +232,7 @@ fn validate_params(raw: RawParams, task: Task, state: &AppState) -> Result<Param
     };
     let file = raw
         .file
+        .take()
         .ok_or_else(|| ApiError::bad_request("missing required field: file"))?;
     // The model this request will run on, resolved once: it answers whether a
     // translation is possible at all and what language the answer will be in.
@@ -192,6 +252,8 @@ fn validate_params(raw: RawParams, task: Task, state: &AppState) -> Result<Param
         itn,
         target_language,
         model_info,
+        vad_mode,
+        vad_parameters,
     })
 }
 
@@ -299,12 +361,15 @@ pub(super) async fn transcribe_chunks(
     pcm: &[f32],
     options: Arc<TranscribeOptions>,
     model_info: Option<&ModelInfo>,
+    vad_mode: VadMode,
+    vad_parameters: VadParameters,
 ) -> Result<Vec<Chunk>, ApiError> {
     let max_sec = state.chunk_max_sec_for_model(model_info);
     // Shared so per-chunk blocking tasks borrow ranges without copying PCM.
     let pcm = Arc::new(pcm.to_vec());
     let mut chunks: Vec<Chunk> = Vec::new();
-    for region in speech_regions(state, Arc::clone(&pcm), max_sec).await? {
+    for region in speech_regions(state, Arc::clone(&pcm), max_sec, vad_mode, vad_parameters).await?
+    {
         for range in chunk_ranges(&pcm[region.clone()], max_sec, state.cfg.vad_threshold) {
             let range = region.start + range.start..region.start + range.end;
             let span = samples_to_sec(range.start)..samples_to_sec(range.end);

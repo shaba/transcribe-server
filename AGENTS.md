@@ -18,6 +18,9 @@ Key invariants:
   `response_format` -> JSON `{"text": "..."}` response. Name no particular
   client in code or comments; README may mention one as an example.
 - Audio decoding uses system libav via ffmpeg-next. No subprocess execs.
+- Silero VAD parameters are owned by `src/chunk/params.rs` and passed per call
+  to `SttEngine::speech_ranges()`. Keep `vad_threshold` separate as the energy
+  chunker threshold.
 
 ## Build and test
 
@@ -29,7 +32,9 @@ cargo test -- --ignored              # real-model tests (need TS_TEST_MODEL=path
 ```
 
 Feature matrix: `audio-ffmpeg` (default; system libavformat/avcodec/avutil/swresample
-devel packages required), `engine-transcribe` (off by default).
+devel packages required), `engine-transcribe` (off by default). Server-wide
+Silero parameters and batch multipart overrides are available when the native
+engine feature is built and `--vad-model` is loaded.
 
 ## Pre-commit gates (all must pass before EVERY commit)
 

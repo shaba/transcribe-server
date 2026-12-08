@@ -5,6 +5,8 @@ pub mod transcribe_cpp;
 
 use std::ops::Range;
 
+use crate::chunk::params::VadParameters;
+
 pub use cancel::CancelFlag;
 
 /// One update from a streaming decode.
@@ -273,6 +275,7 @@ pub trait SttEngine: Send + Sync {
     fn speech_ranges(
         &self,
         pcm: &[f32],
+        _parameters: VadParameters,
         _cancel: &CancelFlag,
     ) -> Result<Vec<Range<usize>>, EngineError> {
         Ok(std::iter::once(0..pcm.len()).collect())

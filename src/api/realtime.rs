@@ -22,6 +22,7 @@ use crate::api::stream::{MAX_WS_FRAME, READ_IDLE_TIMEOUT, pcm16_le};
 use crate::api::transcriptions::transcribe_chunks;
 use crate::api::verbose::joined_text;
 use crate::audio::TARGET_SR;
+use crate::chunk::params::VadMode;
 use crate::chunk::{first_cut, window_samples};
 use crate::engine::TranscribeOptions;
 use crate::server::AppState;
@@ -188,7 +189,30 @@ impl Session {
             .engine
             .resolve_model(self.options.model.as_deref());
         let options = Arc::new(self.options.clone());
-        match transcribe_chunks(&self.state, pcm, options, model.as_ref()).await {
+        let vad_mode = if self.state.engine.has_vad() {
+            VadMode::Silero
+        } else {
+            VadMode::Energy
+        };
+        let vad_parameters = match self.state.cfg.vad_parameters() {
+            Ok(parameters) => parameters,
+            Err(error) => {
+                self.turn = Err(ApiError::internal(format!(
+                    "invalid Silero VAD configuration: {error}"
+                )));
+                return;
+            }
+        };
+        match transcribe_chunks(
+            &self.state,
+            pcm,
+            options,
+            model.as_ref(),
+            vad_mode,
+            vad_parameters,
+        )
+        .await
+        {
             Ok(chunks) => done.push(joined_text(&chunks)),
             Err(e) => self.turn = Err(e),
         }
