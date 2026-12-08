@@ -9,6 +9,7 @@ use tokio::sync::OwnedSemaphorePermit;
 
 use crate::api::error::ApiError;
 use crate::audio::samples_to_sec;
+use crate::chunk::params::{VadMode, VadParameters};
 use crate::chunk::{join_speech, window_samples};
 use crate::engine::cancel::CancelOnDrop;
 use crate::engine::{CancelFlag, EngineError, TranscribeOptions, Transcript};
@@ -34,9 +35,11 @@ pub(crate) async fn speech_regions(
     state: &AppState,
     pcm: Arc<Vec<f32>>,
     max_sec: f32,
+    mode: VadMode,
+    parameters: VadParameters,
 ) -> Result<Vec<Range<usize>>, ApiError> {
     let len = pcm.len();
-    if len == 0 || !state.engine.has_vad() {
+    if len == 0 || mode == VadMode::Energy || !state.engine.has_vad() {
         return Ok(std::iter::once(0..len).collect());
     }
     let permit = engine_slot(state).await?;
@@ -44,7 +47,7 @@ pub(crate) async fn speech_regions(
     let cancel = CancelFlag::new();
     let guard = CancelOnDrop::new(cancel.clone());
     let segments = tokio::task::spawn_blocking(move || {
-        let segments = engine.speech_ranges(&pcm, &cancel);
+        let segments = engine.speech_ranges(&pcm, parameters, &cancel);
         drop(permit);
         segments
     })

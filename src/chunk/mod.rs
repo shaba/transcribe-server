@@ -4,6 +4,8 @@
 //! `max_sec` long, preferring to cut inside silence so that words are
 //! not split across chunk boundaries.
 
+pub mod params;
+
 use std::ops::Range;
 
 use crate::audio::TARGET_SR;
