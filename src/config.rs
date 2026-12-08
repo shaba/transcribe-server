@@ -1,6 +1,8 @@
 use std::io::BufRead;
 use std::path::PathBuf;
 
+use crate::chunk::params::VadParameters;
+
 /// Who owns the listener for on-demand inference.
 #[derive(clap::ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkerMode {
@@ -88,6 +90,60 @@ pub struct Config {
     /// VAD model (Silero); audio without speech is then not transcribed
     #[arg(long, env = "TRANSCRIBE_VAD_MODEL")]
     pub vad_model: Option<PathBuf>,
+
+    /// Silero speech probability threshold
+    #[arg(
+        long,
+        default_value_t = 0.5,
+        env = "TRANSCRIBE_SILERO_THRESHOLD",
+        value_parser = silero_threshold
+    )]
+    pub silero_threshold: f64,
+
+    /// Silero negative threshold, -1 uses the automatic value
+    #[arg(
+        long,
+        default_value_t = -1.0,
+        env = "TRANSCRIBE_SILERO_NEG_THRESHOLD",
+        value_parser = silero_neg_threshold
+    )]
+    pub silero_neg_threshold: f64,
+
+    /// Minimum Silero speech duration in milliseconds
+    #[arg(
+        long,
+        default_value_t = 250,
+        env = "TRANSCRIBE_SILERO_MIN_SPEECH_MS",
+        value_parser = nonnegative_i32
+    )]
+    pub silero_min_speech_ms: i32,
+
+    /// Minimum Silero silence duration in milliseconds
+    #[arg(
+        long,
+        default_value_t = 100,
+        env = "TRANSCRIBE_SILERO_MIN_SILENCE_MS",
+        value_parser = nonnegative_i32
+    )]
+    pub silero_min_silence_ms: i32,
+
+    /// Silero speech padding in milliseconds
+    #[arg(
+        long,
+        default_value_t = 30,
+        env = "TRANSCRIBE_SILERO_SPEECH_PAD_MS",
+        value_parser = nonnegative_i32
+    )]
+    pub silero_speech_pad_ms: i32,
+
+    /// Maximum Silero speech duration in milliseconds, 0 means unlimited
+    #[arg(
+        long,
+        default_value_t = 0,
+        env = "TRANSCRIBE_SILERO_MAX_SPEECH_MS",
+        value_parser = nonnegative_i32
+    )]
+    pub silero_max_speech_ms: i32,
 
     /// Max upload size in megabytes
     // 256 MB is ~2 h of 16 kHz mono 16-bit WAV (an hour is ~110 MB), which is
@@ -185,6 +241,12 @@ impl std::fmt::Debug for Config {
             .field("stream_hop_sec", &self.stream_hop_sec)
             .field("vad_threshold", &self.vad_threshold)
             .field("vad_model", &self.vad_model)
+            .field("silero_threshold", &self.silero_threshold)
+            .field("silero_neg_threshold", &self.silero_neg_threshold)
+            .field("silero_min_speech_ms", &self.silero_min_speech_ms)
+            .field("silero_min_silence_ms", &self.silero_min_silence_ms)
+            .field("silero_speech_pad_ms", &self.silero_speech_pad_ms)
+            .field("silero_max_speech_ms", &self.silero_max_speech_ms)
             .field("max_upload_mb", &self.max_upload_mb)
             .field("pnc", &self.pnc)
             .field("itn", &self.itn)
@@ -232,6 +294,37 @@ fn positive_f32(s: &str) -> Result<f32, String> {
     }
 }
 
+fn silero_threshold(s: &str) -> Result<f64, String> {
+    let value: f64 = s.parse().map_err(|_| format!("invalid number: {s}"))?;
+    if value.is_finite() && value > 0.0 && value <= 1.0 {
+        Ok(value)
+    } else {
+        Err("must be greater than 0 and at most 1".to_string())
+    }
+}
+
+fn silero_neg_threshold(s: &str) -> Result<f64, String> {
+    let normalized = s.trim().to_ascii_lowercase();
+    if matches!(normalized.as_str(), "auto" | "none" | "-1") {
+        return Ok(-1.0);
+    }
+    let value: f64 = s.parse().map_err(|_| format!("invalid number: {s}"))?;
+    if value.is_finite() && (0.0..=1.0).contains(&value) {
+        Ok(value)
+    } else {
+        Err("must be -1, auto, none, or between 0 and 1".to_string())
+    }
+}
+
+fn nonnegative_i32(s: &str) -> Result<i32, String> {
+    let value: i32 = s.parse().map_err(|_| format!("invalid integer: {s}"))?;
+    if value >= 0 {
+        Ok(value)
+    } else {
+        Err("must be at least 0".to_string())
+    }
+}
+
 /// A model to load: user-facing alias plus path to the model file.
 #[derive(Debug, Clone)]
 pub struct ModelSpec {
@@ -240,6 +333,18 @@ pub struct ModelSpec {
 }
 
 impl Config {
+    pub fn vad_parameters(&self) -> Result<VadParameters, String> {
+        VadParameters {
+            threshold: self.silero_threshold,
+            neg_threshold: self.silero_neg_threshold,
+            min_speech_ms: self.silero_min_speech_ms,
+            min_silence_ms: self.silero_min_silence_ms,
+            speech_pad_ms: self.silero_speech_pad_ms,
+            max_speech_ms: self.silero_max_speech_ms,
+        }
+        .validate()
+    }
+
     /// With no worker options the server retains its eager, single-process behavior.
     pub fn on_demand_mode(&self) -> Option<WorkerMode> {
         self.worker_mode.or_else(|| {
@@ -329,6 +434,13 @@ mod tests {
         assert_eq!(cfg.parallel, 1);
         assert_eq!(cfg.chunk_max_sec, 25.0);
         assert_eq!(cfg.vad_threshold, 0.01);
+        assert_eq!(cfg.silero_threshold, 0.5);
+        assert_eq!(cfg.silero_neg_threshold, -1.0);
+        assert_eq!(cfg.silero_min_speech_ms, 250);
+        assert_eq!(cfg.silero_min_silence_ms, 100);
+        assert_eq!(cfg.silero_speech_pad_ms, 30);
+        assert_eq!(cfg.silero_max_speech_ms, 0);
+        assert_eq!(cfg.vad_parameters().unwrap(), VadParameters::default());
         assert_eq!(cfg.max_upload_mb, 256);
         assert_eq!(cfg.engine, "transcribe");
         assert!(cfg.model.is_empty());
@@ -412,6 +524,62 @@ mod tests {
 
     /// Registry indices are process-local, so --device must stay a flag: an
     /// env var invites it into the env files the systemd unit reads.
+    #[test]
+    fn silero_cli_parameters_parse() {
+        let cfg = Config::try_parse_from([
+            "ts",
+            "--silero-threshold",
+            "0.6",
+            "--silero-neg-threshold",
+            "auto",
+            "--silero-min-speech-ms",
+            "300",
+            "--silero-min-silence-ms",
+            "150",
+            "--silero-speech-pad-ms",
+            "50",
+            "--silero-max-speech-ms",
+            "5000",
+        ])
+        .unwrap();
+        assert_eq!(cfg.silero_threshold, 0.6);
+        assert_eq!(cfg.silero_neg_threshold, -1.0);
+        assert_eq!(cfg.silero_min_speech_ms, 300);
+        assert_eq!(cfg.silero_min_silence_ms, 150);
+        assert_eq!(cfg.silero_speech_pad_ms, 50);
+        assert_eq!(cfg.silero_max_speech_ms, 5000);
+
+        assert!(Config::try_parse_from(["ts", "--silero-threshold", "0"]).is_err());
+        assert!(Config::try_parse_from(["ts", "--silero-min-speech-ms", "-1"]).is_err());
+    }
+
+    #[test]
+    fn silero_env_parameters_parse() {
+        unsafe {
+            std::env::set_var("TRANSCRIBE_SILERO_THRESHOLD", "0.65");
+            std::env::set_var("TRANSCRIBE_SILERO_NEG_THRESHOLD", "0.45");
+            std::env::set_var("TRANSCRIBE_SILERO_MIN_SPEECH_MS", "275");
+            std::env::set_var("TRANSCRIBE_SILERO_MIN_SILENCE_MS", "125");
+            std::env::set_var("TRANSCRIBE_SILERO_SPEECH_PAD_MS", "40");
+            std::env::set_var("TRANSCRIBE_SILERO_MAX_SPEECH_MS", "4500");
+        }
+        let cfg = Config::try_parse_from(["ts"]).unwrap();
+        unsafe {
+            std::env::remove_var("TRANSCRIBE_SILERO_THRESHOLD");
+            std::env::remove_var("TRANSCRIBE_SILERO_NEG_THRESHOLD");
+            std::env::remove_var("TRANSCRIBE_SILERO_MIN_SPEECH_MS");
+            std::env::remove_var("TRANSCRIBE_SILERO_MIN_SILENCE_MS");
+            std::env::remove_var("TRANSCRIBE_SILERO_SPEECH_PAD_MS");
+            std::env::remove_var("TRANSCRIBE_SILERO_MAX_SPEECH_MS");
+        }
+        assert_eq!(cfg.silero_threshold, 0.65);
+        assert_eq!(cfg.silero_neg_threshold, 0.45);
+        assert_eq!(cfg.silero_min_speech_ms, 275);
+        assert_eq!(cfg.silero_min_silence_ms, 125);
+        assert_eq!(cfg.silero_speech_pad_ms, 40);
+        assert_eq!(cfg.silero_max_speech_ms, 4500);
+    }
+
     #[test]
     fn device_flag_parses_index_and_has_no_env_var() {
         let cfg = Config::try_parse_from(["ts", "--device", "1"]).unwrap();

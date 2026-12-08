@@ -304,6 +304,12 @@ Every flag can also be set through its environment variable (flag wins).
 | `--stream-hop-sec` | `TRANSCRIBE_STREAM_HOP_SEC` | `1` | Interval between tentative WebSocket hypotheses |
 | `--vad-threshold` | `TRANSCRIBE_VAD_THRESHOLD` | `0.01` | Energy VAD threshold for chunk splitting |
 | `--vad-model` | `TRANSCRIBE_VAD_MODEL` | (none) | Silero VAD model (GGUF or whisper.cpp `.bin`); see [Skipping silence](#skipping-silence) |
+| `--silero-threshold` | `TRANSCRIBE_SILERO_THRESHOLD` | `0.5` | Silero speech probability threshold, in `(0, 1]` |
+| `--silero-neg-threshold` | `TRANSCRIBE_SILERO_NEG_THRESHOLD` | `-1` | Silero exit threshold; `-1`, `auto`, or `none` uses the native automatic value |
+| `--silero-min-speech-ms` | `TRANSCRIBE_SILERO_MIN_SPEECH_MS` | `250` | Minimum detected speech duration in milliseconds |
+| `--silero-min-silence-ms` | `TRANSCRIBE_SILERO_MIN_SILENCE_MS` | `100` | Minimum silence duration in milliseconds |
+| `--silero-speech-pad-ms` | `TRANSCRIBE_SILERO_SPEECH_PAD_MS` | `30` | Speech padding in milliseconds |
+| `--silero-max-speech-ms` | `TRANSCRIBE_SILERO_MAX_SPEECH_MS` | `0` | Maximum speech duration in milliseconds; `0` means unlimited |
 | `--max-upload-mb` | `TRANSCRIBE_MAX_UPLOAD_MB` | `256` | Max upload size in megabytes ([why 256](#upload-size-and-memory)) |
 | `--pnc` | `TRANSCRIBE_PNC` | model default | Punctuation and capitalization: `on` or `off` |
 | `--itn` | `TRANSCRIBE_ITN` | model default | Inverse text normalization ("twenty five" -> "25"): `on` or `off` |
@@ -427,6 +433,8 @@ OpenAI-compatible multipart transcription. Fields:
 | `response_format` | no | `json` (default), `verbose_json` or `text` |
 | `pnc` | no | Punctuation and capitalization: `on`/`off`; default from `--pnc` |
 | `itn` | no | Inverse text normalization: `on`/`off`; default from `--itn` |
+| `vad`, `vad[mode]` | no | Silero mode: `silero` or `energy`; default follows whether `--vad-model` is loaded |
+| `vad[...]` | no | Per-request Silero overrides: `threshold`, `neg_threshold`, `min_speech_ms`, `min_silence_ms`, `speech_pad_ms`, `max_speech_ms` |
 
 Unknown extra fields (`temperature`, `prompt`, ...) are ignored, like the
 OpenAI API does. Long audio is split into chunks at energy-VAD silence points
@@ -480,9 +488,50 @@ curl -s -H "Authorization: Bearer secret" \
 
 Some models write words that nobody said when they are given noise or a long
 pause. With `--vad-model`, only the parts of an upload that contain speech are
-transcribed, and an upload without speech returns an empty text. Pauses of up
-to 2 s stay in, and times in `verbose_json` still count from the start of the
-file. WebSocket streaming does not use the VAD model.
+transcribed, and an upload without speech returns an empty text. Times in
+`verbose_json` still count from the start of the file. `/v1/audio/stream` does
+not use the Silero model and continues to use energy-based chunk splitting.
+Server-wide Silero settings apply to `/v1/realtime` committed turns, but
+Realtime start frames do not currently accept per-request `vad[...]` overrides.
+
+Server-wide Silero parameters use the native `VadOptions` defaults. A request
+can override them with bracket fields. OpenAI SDK `extra_body` nested values
+produce these bracket fields on the wire:
+
+```sh
+curl -s -F file=@meeting.wav \
+  -F 'vad=silero' -F 'vad[threshold]=0.6' \
+  -F 'vad[min_silence_ms]=150' \
+  http://127.0.0.1:8010/v1/audio/transcriptions
+```
+
+Unknown keys inside `vad[...]` return `400`. Unknown top-level multipart fields
+remain ignored. This is the wire format produced by the OpenAI SDK's `extra_body`
+argument for nested objects:
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://127.0.0.1:8010/v1", api_key="secret")
+with open("meeting.wav", "rb") as audio:
+    client.audio.transcriptions.create(
+        file=audio,
+        model="default",
+        extra_body={
+            "vad": {
+                "mode": "silero",
+                "threshold": 0.6,
+                "speech_pad_ms": 50,
+            }
+        },
+    )
+```
+
+The SDK serializes the nested `vad` object as fields such as `vad[mode]`,
+`vad[threshold]`, and `vad[speech_pad_ms]`.
+`vad=energy` disables Silero speech-region filtering for that request. The
+Silero threshold is distinct from `--vad-threshold`, which controls the existing
+energy chunker.
 
 #### `response_format=verbose_json`
 
@@ -604,7 +653,10 @@ that pool is full. Raise the limit only together with the RAM to back it.
 ### WS /v1/realtime
 
 Transcription over the OpenAI Realtime API, for clients that record from a
-microphone. `?model=` picks the model. Send `input_audio_buffer.append` events
+microphone. Each committed turn uses the loaded server-wide Silero VAD model and
+`--silero-*` / `TRANSCRIBE_SILERO_*` parameters; Realtime start frames do not
+currently accept per-request `vad[...]` overrides. `?model=` picks the model.
+Send `input_audio_buffer.append` events
 with base64 PCM16 (16 kHz mono) and `input_audio_buffer.commit` when the speaker
 is done; the text arrives as
 `conversation.item.input_audio_transcription.completed`.

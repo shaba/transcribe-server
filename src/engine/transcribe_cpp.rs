@@ -31,6 +31,7 @@ use transcribe_cpp::{
     SessionOptions, StreamOptions, VadOptions, VadSession, init_backends_default,
 };
 
+use crate::chunk::params::VadParameters;
 use crate::config::ModelSpec;
 use crate::engine::{
     CancelFlag, EngineError, ModelInfo, StreamUpdate, SttEngine, SttStream, Task, TimedSpan,
@@ -64,11 +65,6 @@ pub struct TranscribeCppEngine {
     session_options: SessionOptions,
     vad: Option<Mutex<VadSession>>,
 }
-
-/// Padding around each speech segment. With less, the model loses the pauses
-/// around the speech and its text changes. Pauses shorter than two of these
-/// stay in the audio.
-const SPEECH_PAD_MS: i32 = 1000;
 
 impl TranscribeCppEngine {
     pub fn load(specs: &[ModelSpec], options: LoadOptions) -> Result<Self, EngineError> {
@@ -194,6 +190,7 @@ impl TranscribeCppEngine {
             return Ok(ModelOptions {
                 backend: if no_gpu { Backend::Cpu } else { Backend::Auto },
                 no_mmap,
+                metadata_only: false,
                 ..ModelOptions::default()
             });
         };
@@ -203,6 +200,7 @@ impl TranscribeCppEngine {
             backend: if no_gpu { Backend::Cpu } else { Backend::Auto },
             device: Some(device),
             no_mmap,
+            metadata_only: false,
         })
     }
 
@@ -435,6 +433,17 @@ fn resolve_pnc(requested: Option<bool>, supported: bool) -> Pnc {
 }
 
 /// [`resolve_pnc`] for the ITN switch; the two crate enums are distinct types.
+fn vad_options(parameters: VadParameters) -> VadOptions {
+    VadOptions {
+        threshold: parameters.threshold,
+        neg_threshold: parameters.neg_threshold,
+        min_speech_ms: parameters.min_speech_ms,
+        min_silence_ms: parameters.min_silence_ms,
+        speech_pad_ms: parameters.speech_pad_ms,
+        max_speech_ms: parameters.max_speech_ms,
+    }
+}
+
 fn resolve_itn(requested: Option<bool>, supported: bool) -> Itn {
     match (requested, supported) {
         (Some(true), true) => Itn::On,
@@ -700,15 +709,13 @@ impl SttEngine for TranscribeCppEngine {
     fn speech_ranges(
         &self,
         pcm: &[f32],
+        parameters: VadParameters,
         cancel: &CancelFlag,
     ) -> Result<Vec<Range<usize>>, EngineError> {
         let Some(vad) = &self.vad else {
             return Ok(Vec::new());
         };
-        let options = VadOptions {
-            speech_pad_ms: SPEECH_PAD_MS,
-            ..VadOptions::default()
-        };
+        let options = vad_options(parameters);
         let mut session = crate::lock_unpoisoned(vad);
         // Same abort path as `transcribe`, including the check for a cancel
         // that landed before the abort action was installed.
@@ -766,7 +773,8 @@ impl SttEngine for TranscribeCppEngine {
 
 #[cfg(test)]
 mod tests {
-    use super::{LoadOptions, TranscribeCppEngine, convert, resolve_itn, resolve_pnc};
+    use super::{LoadOptions, TranscribeCppEngine, convert, resolve_itn, resolve_pnc, vad_options};
+    use crate::chunk::params::VadParameters;
     use crate::config::ModelSpec;
     use crate::engine::{CancelFlag, SttEngine, TranscribeOptions};
     use transcribe_cpp::{Backend, Itn, Pnc};
@@ -787,6 +795,24 @@ mod tests {
             assert_eq!(resolve_pnc(requested, false), Pnc::Default);
             assert_eq!(resolve_itn(requested, false), Itn::Default);
         }
+    }
+
+    #[test]
+    fn vad_options_maps_every_parameter() {
+        let options = vad_options(VadParameters {
+            threshold: 0.6,
+            neg_threshold: 0.45,
+            min_speech_ms: 300,
+            min_silence_ms: 150,
+            speech_pad_ms: 50,
+            max_speech_ms: 5000,
+        });
+        assert_eq!(options.threshold, 0.6);
+        assert_eq!(options.neg_threshold, 0.45);
+        assert_eq!(options.min_speech_ms, 300);
+        assert_eq!(options.min_silence_ms, 150);
+        assert_eq!(options.speech_pad_ms, 50);
+        assert_eq!(options.max_speech_ms, 5000);
     }
 
     #[test]
