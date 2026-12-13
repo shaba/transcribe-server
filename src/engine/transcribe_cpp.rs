@@ -203,6 +203,7 @@ impl TranscribeCppEngine {
             backend: if no_gpu { Backend::Cpu } else { Backend::Auto },
             device: Some(device),
             no_mmap,
+            ..ModelOptions::default()
         })
     }
 
