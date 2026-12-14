@@ -22,7 +22,7 @@ use crate::api::exec::{speech_regions, transcribe_range};
 use crate::api::verbose::{self, Chunk};
 use crate::audio::{AudioError, decode_to_pcm_16k, samples_to_sec};
 use crate::chunk::chunk_ranges;
-use crate::chunk::params::{VadMode, VadOverrides, VadParameters};
+use crate::chunk::params::{VadMode, VadOverrides, VadParameters, truncate_for_error};
 use crate::config::toggle;
 use crate::engine::{ModelInfo, Task, TranscribeOptions};
 use crate::server::AppState;
@@ -170,8 +170,13 @@ async fn collect_params(mut multipart: Multipart, limit_mb: usize) -> Result<Raw
 }
 
 fn resolve_vad(raw: &RawParams, state: &AppState) -> Result<(VadMode, VadParameters), ApiError> {
+    if !state.cfg.vad_overrides && !raw.vad_fields.is_empty() {
+        return Err(ApiError::bad_request("VAD request overrides are disabled"));
+    }
+
     let mut overrides = VadOverrides::default();
     let mut mode: Option<VadMode> = None;
+    let mut has_parameter_overrides = false;
 
     for (name, value) in &raw.vad_fields {
         if name == "vad" {
@@ -184,7 +189,9 @@ fn resolve_vad(raw: &RawParams, state: &AppState) -> Result<(VadMode, VadParamet
         let key = name
             .strip_prefix("vad[")
             .and_then(|name| name.strip_suffix(']'))
-            .ok_or_else(|| ApiError::bad_request(format!("invalid vad field: {name}")))?;
+            .ok_or_else(|| {
+                ApiError::bad_request(format!("invalid vad field: {}", truncate_for_error(name)))
+            })?;
         if key == "mode" {
             mode = Some(
                 VadMode::parse(value)
@@ -194,24 +201,45 @@ fn resolve_vad(raw: &RawParams, state: &AppState) -> Result<(VadMode, VadParamet
             overrides
                 .parse_field(key, value)
                 .map_err(|e| ApiError::bad_request(format!("invalid vad parameter: {e}")))?;
+            has_parameter_overrides = true;
         }
     }
 
-    let resolved =
-        overrides
-            .apply(state.cfg.vad_parameters().map_err(|e| {
-                ApiError::bad_request(format!("invalid Silero VAD configuration: {e}"))
-            })?)
-            .map_err(|e| ApiError::bad_request(format!("invalid vad parameter: {e}")))?;
     let resolved_mode = mode.unwrap_or(if state.engine.has_vad() {
         VadMode::Silero
     } else {
         VadMode::Energy
     });
+    if has_parameter_overrides && resolved_mode != VadMode::Silero {
+        return Err(ApiError::bad_request(
+            "vad parameter overrides require Silero mode",
+        ));
+    }
+    if has_parameter_overrides && !state.engine.has_vad() {
+        return Err(ApiError::bad_request(
+            "vad parameter overrides require a loaded VAD model",
+        ));
+    }
     if resolved_mode == VadMode::Silero && !state.engine.has_vad() {
         return Err(ApiError::bad_request(
             "Silero VAD is requested but no VAD model is loaded",
         ));
+    }
+    let defaults = state
+        .cfg
+        .vad_parameters()
+        .map_err(|e| ApiError::internal(format!("invalid Silero VAD configuration: {e}")))?;
+    let resolved = overrides
+        .apply(defaults)
+        .map_err(|e| ApiError::bad_request(format!("invalid vad parameter: {e}")))?;
+    if overrides
+        .threshold
+        .is_some_and(|threshold| threshold < state.cfg.silero_min_override_threshold)
+    {
+        return Err(ApiError::bad_request(format!(
+            "threshold override must be at least {}",
+            state.cfg.silero_min_override_threshold
+        )));
     }
     Ok((resolved_mode, resolved))
 }

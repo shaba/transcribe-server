@@ -5,13 +5,16 @@ pub enum VadMode {
     Silero,
 }
 
+const MAX_VAD_DURATION_MS: i32 = 60_000;
+
 impl VadMode {
     pub fn parse(value: &str) -> Result<Self, String> {
         match value.trim().to_ascii_lowercase().as_str() {
             "energy" => Ok(Self::Energy),
             "silero" => Ok(Self::Silero),
             other => Err(format!(
-                "unknown vad mode: {other} (expected energy or silero)"
+                "unknown vad mode: {} (expected energy or silero)",
+                truncate_for_error(other)
             )),
         }
     }
@@ -34,7 +37,7 @@ impl Default for VadParameters {
             neg_threshold: -1.0,
             min_speech_ms: 250,
             min_silence_ms: 100,
-            speech_pad_ms: 30,
+            speech_pad_ms: 1000,
             max_speech_ms: 0,
         }
     }
@@ -61,6 +64,9 @@ impl VadParameters {
         ] {
             if value < 0 {
                 return Err(format!("{name} must be at least 0"));
+            }
+            if value > MAX_VAD_DURATION_MS {
+                return Err(format!("{name} must be at most {MAX_VAD_DURATION_MS} ms"));
             }
         }
         Ok(self)
@@ -94,7 +100,7 @@ impl VadOverrides {
             "min_silence_ms" => self.min_silence_ms = Some(parse_i32(name, value)?),
             "speech_pad_ms" => self.speech_pad_ms = Some(parse_i32(name, value)?),
             "max_speech_ms" => self.max_speech_ms = Some(parse_i32(name, value)?),
-            other => return Err(format!("unknown vad key: {other}")),
+            other => return Err(format!("unknown vad key: {}", truncate_for_error(other))),
         }
         Ok(())
     }
@@ -123,6 +129,19 @@ impl VadOverrides {
     }
 }
 
+/// Shorten a client-controlled string before it is reflected into an error
+/// body: multipart field names and values have no length cap of their own.
+pub(crate) fn truncate_for_error(name: &str) -> String {
+    const MAX_CHARS: usize = 64;
+
+    let mut chars = name.chars();
+    let mut short_name = chars.by_ref().take(MAX_CHARS).collect::<String>();
+    if chars.next().is_some() {
+        short_name.push_str("...");
+    }
+    short_name
+}
+
 fn parse_f64(name: &str, value: &str) -> Result<f64, String> {
     value
         .trim()
@@ -141,8 +160,10 @@ fn parse_i32(name: &str, value: &str) -> Result<i32, String> {
 mod tests {
     use super::*;
 
+    /// The server keeps 1000 ms padding even though native `VadOptions` defaults
+    /// to 30 ms: lower padding can drop pauses and change transcript text.
     #[test]
-    fn defaults_match_native_defaults() {
+    fn defaults_match_server_defaults() {
         assert_eq!(
             VadParameters::default(),
             VadParameters {
@@ -150,7 +171,7 @@ mod tests {
                 neg_threshold: -1.0,
                 min_speech_ms: 250,
                 min_silence_ms: 100,
-                speech_pad_ms: 30,
+                speech_pad_ms: 1000,
                 max_speech_ms: 0,
             }
         );
@@ -198,6 +219,48 @@ mod tests {
             .apply(VadParameters::default())
             .is_err()
         );
+    }
+
+    #[test]
+    fn millisecond_values_are_bounded() {
+        let defaults = VadParameters::default();
+        for parameters in [
+            VadParameters {
+                min_speech_ms: 60_001,
+                ..defaults
+            },
+            VadParameters {
+                min_silence_ms: 60_001,
+                ..defaults
+            },
+            VadParameters {
+                speech_pad_ms: 60_001,
+                ..defaults
+            },
+            VadParameters {
+                max_speech_ms: 60_001,
+                ..defaults
+            },
+        ] {
+            assert!(parameters.validate().is_err(), "{parameters:?}");
+        }
+        assert!(
+            VadParameters {
+                min_speech_ms: 60_000,
+                min_silence_ms: 60_000,
+                speech_pad_ms: 60_000,
+                max_speech_ms: 60_000,
+                ..defaults
+            }
+            .validate()
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn reflected_field_names_are_truncated() {
+        assert_eq!(truncate_for_error(&"x".repeat(100)).len(), 67);
+        assert_eq!(truncate_for_error("short"), "short");
     }
 
     #[test]

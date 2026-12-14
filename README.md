@@ -307,11 +307,13 @@ Every flag can also be set through its environment variable (flag wins).
 | `--vad-threshold` | `TRANSCRIBE_VAD_THRESHOLD` | `0.01` | Energy VAD threshold for chunk splitting |
 | `--vad-model` | `TRANSCRIBE_VAD_MODEL` | (none) | Silero VAD model (GGUF or whisper.cpp `.bin`); see [Skipping silence](#skipping-silence) |
 | `--silero-threshold` | `TRANSCRIBE_SILERO_THRESHOLD` | `0.5` | Silero speech probability threshold, in `(0, 1]` |
+| `--silero-min-override-threshold` | `TRANSCRIBE_SILERO_MIN_OVERRIDE_THRESHOLD` | `0.01` | Minimum threshold accepted from a per-request VAD override |
+| `--vad-overrides` | `TRANSCRIBE_VAD_OVERRIDES` | `on` | Allow per-request VAD mode and parameter overrides; `off` rejects `vad` and `vad[...]` fields with `400` |
 | `--silero-neg-threshold` | `TRANSCRIBE_SILERO_NEG_THRESHOLD` | `-1` | Silero exit threshold; `-1`, `auto`, or `none` uses the native automatic value |
-| `--silero-min-speech-ms` | `TRANSCRIBE_SILERO_MIN_SPEECH_MS` | `250` | Minimum detected speech duration in milliseconds |
-| `--silero-min-silence-ms` | `TRANSCRIBE_SILERO_MIN_SILENCE_MS` | `100` | Minimum silence duration in milliseconds |
-| `--silero-speech-pad-ms` | `TRANSCRIBE_SILERO_SPEECH_PAD_MS` | `30` | Speech padding in milliseconds |
-| `--silero-max-speech-ms` | `TRANSCRIBE_SILERO_MAX_SPEECH_MS` | `0` | Maximum speech duration in milliseconds; `0` means unlimited |
+| `--silero-min-speech-ms` | `TRANSCRIBE_SILERO_MIN_SPEECH_MS` | `250` | Minimum detected speech duration in milliseconds (0-60000) |
+| `--silero-min-silence-ms` | `TRANSCRIBE_SILERO_MIN_SILENCE_MS` | `100` | Minimum silence duration in milliseconds (0-60000) |
+| `--silero-speech-pad-ms` | `TRANSCRIBE_SILERO_SPEECH_PAD_MS` | `1000` | Speech padding in milliseconds (0-60000); less can remove pauses and change transcript text |
+| `--silero-max-speech-ms` | `TRANSCRIBE_SILERO_MAX_SPEECH_MS` | `0` | Maximum speech duration in milliseconds (0-60000); `0` means unlimited |
 | `--max-upload-mb` | `TRANSCRIBE_MAX_UPLOAD_MB` | `256` | Max upload size in megabytes ([why 256](#upload-size-and-memory)) |
 | `--pnc` | `TRANSCRIBE_PNC` | model default | Punctuation and capitalization: `on` or `off` |
 | `--itn` | `TRANSCRIBE_ITN` | model default | Inverse text normalization ("twenty five" -> "25"): `on` or `off` |
@@ -436,7 +438,7 @@ OpenAI-compatible multipart transcription. Fields:
 | `pnc` | no | Punctuation and capitalization: `on`/`off`; default from `--pnc` |
 | `itn` | no | Inverse text normalization: `on`/`off`; default from `--itn` |
 | `vad`, `vad[mode]` | no | Silero mode: `silero` or `energy`; default follows whether `--vad-model` is loaded |
-| `vad[...]` | no | Per-request Silero overrides: `threshold`, `neg_threshold`, `min_speech_ms`, `min_silence_ms`, `speech_pad_ms`, `max_speech_ms` |
+| `vad[...]` | no | Per-request Silero overrides: `threshold`, `neg_threshold`, `min_speech_ms`, `min_silence_ms`, `speech_pad_ms`, `max_speech_ms`; requires Silero mode and a loaded VAD model |
 
 Unknown extra fields (`temperature`, `prompt`, ...) are ignored, like the
 OpenAI API does. Long audio is split into chunks at energy-VAD silence points
@@ -496,8 +498,21 @@ not use the Silero model and continues to use energy-based chunk splitting.
 Server-wide Silero settings apply to `/v1/realtime` committed turns, but
 Realtime start frames do not currently accept per-request `vad[...]` overrides.
 
-Server-wide Silero parameters use the native `VadOptions` defaults. A request
-can override them with bracket fields. OpenAI SDK `extra_body` nested values
+Server-wide Silero parameters default to threshold `0.5`, negative threshold
+`-1` (native automatic), minimum speech `250 ms`, minimum silence `100 ms`,
+speech padding `1000 ms`, and unlimited maximum speech. Padding preserves up
+to one second of pause on each side of a speech region; less padding can remove
+pauses and change transcript text. Millisecond values must be between 0 and
+60000 (0 for maximum speech means unlimited).
+
+A request can override server-wide `--silero-*` values with bracket fields.
+Request values take precedence. `--silero-min-override-threshold` sets the
+minimum threshold a request may provide (default `0.01`); a lower request value
+returns `400`. This floor applies only to request overrides, not the
+server-wide `--silero-threshold`. Overrides return `400` if the request selects
+Energy mode or no VAD model is loaded. `--vad-overrides off` rejects any request
+containing a `vad` or `vad[...]` field with `400`, including `vad=energy`,
+`vad=silero`, and `vad[mode]`; the default is `on`. OpenAI SDK `extra_body` nested values
 produce these bracket fields on the wire:
 
 ```sh
@@ -531,9 +546,11 @@ with open("meeting.wav", "rb") as audio:
 
 The SDK serializes the nested `vad` object as fields such as `vad[mode]`,
 `vad[threshold]`, and `vad[speech_pad_ms]`.
-`vad=energy` disables Silero speech-region filtering for that request. The
-Silero threshold is distinct from `--vad-threshold`, which controls the existing
-energy chunker.
+When a VAD model is loaded and overrides are enabled, `vad=energy` remains
+request-selectable and disables Silero speech-region filtering for that request;
+there is no server option to forbid this mode choice except
+`--vad-overrides off`, which rejects all `vad` and `vad[...]` fields. The Silero threshold is distinct from
+`--vad-threshold`, which controls the existing energy chunker.
 
 #### `response_format=verbose_json`
 

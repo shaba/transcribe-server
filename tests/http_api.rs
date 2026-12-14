@@ -900,19 +900,114 @@ async fn repeated_vad_fields_use_the_last_value() {
 }
 
 #[tokio::test]
+async fn request_threshold_override_respects_the_configured_floor() {
+    let captured = Arc::new(std::sync::Mutex::new(None));
+    let engine = Arc::new(CapturingVad {
+        captured: Arc::clone(&captured),
+    });
+    let mut config = (*cfg(&[])).clone();
+    config.silero_min_override_threshold = 0.25;
+    let base = spawn_app_with_cfg(engine, auth_keys(&[]), Arc::new(config)).await;
+
+    let form = transcription_form(wav_16k_mono(1.0), "a.wav").text("vad[threshold]", "0.2");
+    assert_eq!(post_transcription(&base, form, None).await.status(), 400);
+
+    let form = transcription_form(wav_16k_mono(1.0), "a.wav").text("vad[threshold]", "0.25");
+    assert_eq!(post_transcription(&base, form, None).await.status(), 200);
+    assert_eq!(captured.lock().unwrap().unwrap().threshold, 0.25);
+}
+
+#[tokio::test]
 async fn invalid_vad_overrides_are_400_before_transcription() {
     let base = spawn_with_vad(std::iter::once(0..16_000).collect()).await;
 
     for (field, value) in [
         ("vad[threshold]", "0"),
+        ("vad[threshold]", "0.009"),
         ("vad[neg_threshold]", "0.8"),
         ("vad[min_speech_ms]", "-1"),
+        ("vad[min_speech_ms]", "60001"),
         ("vad[unknown]", "1"),
     ] {
         let form = transcription_form(wav_16k_mono(1.0), "a.wav").text(field, value);
         let resp = post_transcription(&base, form, None).await;
         assert_eq!(resp.status(), 400, "field={field} value={value}");
     }
+}
+
+#[tokio::test]
+async fn vad_parameter_overrides_require_silero_mode_and_a_loaded_model() {
+    let base = spawn_fake_app(auth_keys(&[])).await;
+    let form = transcription_form(wav_16k_mono(1.0), "a.wav").text("vad[threshold]", "0.6");
+    assert_eq!(post_transcription(&base, form, None).await.status(), 400);
+
+    let base = spawn_with_vad(std::iter::once(0..16_000).collect()).await;
+    let form = transcription_form(wav_16k_mono(1.0), "a.wav")
+        .text("vad", "energy")
+        .text("vad[threshold]", "0.6");
+    assert_eq!(post_transcription(&base, form, None).await.status(), 400);
+}
+
+#[tokio::test]
+async fn malformed_vad_field_names_have_bounded_error_messages() {
+    for (field, value) in [
+        (format!("vad[{}]", "x".repeat(1024)), "1".to_string()),
+        (format!("vad[{}", "x".repeat(1024)), "1".to_string()),
+        ("vad".to_string(), "x".repeat(1024)),
+    ] {
+        let base = spawn_with_vad(std::iter::once(0..16_000).collect()).await;
+        let form = transcription_form(wav_16k_mono(1.0), "a.wav").text(field, value);
+        let resp = post_transcription(&base, form, None).await;
+        assert_eq!(resp.status(), 400);
+        let json = json_body(resp).await;
+        let message = json["error"]["message"].as_str().expect("error message");
+        assert!(message.len() < 160, "message length was {}", message.len());
+        assert!(!message.contains(&"x".repeat(100)), "{message}");
+    }
+}
+
+#[tokio::test]
+async fn vad_overrides_can_be_disabled_by_the_operator() {
+    let captured = Arc::new(std::sync::Mutex::new(None));
+    let engine = Arc::new(CapturingVad {
+        captured: Arc::clone(&captured),
+    });
+    let base = spawn_app_with_cfg(engine, auth_keys(&[]), cfg(&["--vad-overrides", "off"])).await;
+
+    for (field, value) in [
+        ("vad", "energy"),
+        ("vad", "silero"),
+        ("vad[mode]", "energy"),
+        ("vad[threshold]", "0.6"),
+    ] {
+        let form = transcription_form(wav_16k_mono(1.0), "a.wav").text(field, value);
+        let resp = post_transcription(&base, form, None).await;
+        assert_eq!(resp.status(), 400);
+        let json = json_body(resp).await;
+        assert_eq!(
+            json["error"]["message"],
+            "VAD request overrides are disabled"
+        );
+    }
+
+    let form = transcription_form(wav_16k_mono(1.0), "a.wav");
+    assert_eq!(post_transcription(&base, form, None).await.status(), 200);
+    let parameters = captured.lock().unwrap().unwrap();
+    assert_eq!(parameters, VadParameters::default());
+}
+
+#[tokio::test]
+async fn invalid_server_vad_configuration_is_internal_error() {
+    let captured = Arc::new(std::sync::Mutex::new(None));
+    let engine = Arc::new(CapturingVad {
+        captured: Arc::clone(&captured),
+    });
+    let mut config = (*cfg(&[])).clone();
+    config.silero_min_speech_ms = 60_001;
+    let base = spawn_app_with_cfg(engine, auth_keys(&[]), Arc::new(config)).await;
+    let form = transcription_form(wav_16k_mono(1.0), "a.wav").text("vad", "silero");
+    let resp = post_transcription(&base, form, None).await;
+    assert_eq!(resp.status(), 500);
 }
 
 #[tokio::test]

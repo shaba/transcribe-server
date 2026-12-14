@@ -100,6 +100,25 @@ pub struct Config {
     )]
     pub silero_threshold: f64,
 
+    /// Minimum Silero threshold allowed in a per-request override
+    #[arg(
+        long,
+        default_value_t = 0.01,
+        env = "TRANSCRIBE_SILERO_MIN_OVERRIDE_THRESHOLD",
+        value_parser = silero_threshold
+    )]
+    pub silero_min_override_threshold: f64,
+
+    /// Allow per-request VAD mode and parameter overrides: on|off
+    #[arg(
+        long,
+        default_value_t = true,
+        env = "TRANSCRIBE_VAD_OVERRIDES",
+        value_parser = toggle,
+        action = clap::ArgAction::Set
+    )]
+    pub vad_overrides: bool,
+
     /// Silero negative threshold, -1 uses the automatic value
     #[arg(
         long,
@@ -127,10 +146,10 @@ pub struct Config {
     )]
     pub silero_min_silence_ms: i32,
 
-    /// Silero speech padding in milliseconds
+    /// Silero speech padding in milliseconds; less can remove pauses and change transcript text
     #[arg(
         long,
-        default_value_t = 30,
+        default_value_t = 1000,
         env = "TRANSCRIBE_SILERO_SPEECH_PAD_MS",
         value_parser = nonnegative_i32
     )]
@@ -242,6 +261,11 @@ impl std::fmt::Debug for Config {
             .field("vad_threshold", &self.vad_threshold)
             .field("vad_model", &self.vad_model)
             .field("silero_threshold", &self.silero_threshold)
+            .field(
+                "silero_min_override_threshold",
+                &self.silero_min_override_threshold,
+            )
+            .field("vad_overrides", &self.vad_overrides)
             .field("silero_neg_threshold", &self.silero_neg_threshold)
             .field("silero_min_speech_ms", &self.silero_min_speech_ms)
             .field("silero_min_silence_ms", &self.silero_min_silence_ms)
@@ -425,20 +449,39 @@ mod tests {
     use super::*;
     use clap::Parser;
     use std::io::Write;
+    use std::sync::Mutex;
+
+    /// Tests that read process-global environment variables (through config
+    /// parsing) or mutate them share this lock, because Rust runs tests in
+    /// parallel threads.
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    /// Parse a config while holding the environment lock, for tests that do
+    /// not mutate the environment themselves.
+    fn parse_config<I, T>(args: I) -> Result<Config, clap::Error>
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<std::ffi::OsString> + Clone,
+    {
+        let _guard = ENV_LOCK.lock().unwrap();
+        Config::try_parse_from(args)
+    }
 
     #[test]
     fn defaults() {
-        let cfg = Config::try_parse_from(["ts"]).unwrap();
+        let cfg = parse_config(["ts"]).unwrap();
         assert_eq!(cfg.host, "127.0.0.1");
         assert_eq!(cfg.port, 8010);
         assert_eq!(cfg.parallel, 1);
         assert_eq!(cfg.chunk_max_sec, 25.0);
         assert_eq!(cfg.vad_threshold, 0.01);
         assert_eq!(cfg.silero_threshold, 0.5);
+        assert_eq!(cfg.silero_min_override_threshold, 0.01);
+        assert!(cfg.vad_overrides);
         assert_eq!(cfg.silero_neg_threshold, -1.0);
         assert_eq!(cfg.silero_min_speech_ms, 250);
         assert_eq!(cfg.silero_min_silence_ms, 100);
-        assert_eq!(cfg.silero_speech_pad_ms, 30);
+        assert_eq!(cfg.silero_speech_pad_ms, 1000);
         assert_eq!(cfg.silero_max_speech_ms, 0);
         assert_eq!(cfg.vad_parameters().unwrap(), VadParameters::default());
         assert_eq!(cfg.max_upload_mb, 256);
@@ -481,17 +524,14 @@ mod tests {
             ),
             (vec!["--idle-timeout", "0"], 0, 0),
         ] {
-            let cfg = Config::try_parse_from(std::iter::once("ts").chain(args)).unwrap();
+            let cfg = parse_config(std::iter::once("ts").chain(args)).unwrap();
             assert_eq!(cfg.on_demand_mode(), Some(WorkerMode::Supervised));
             assert_eq!(
                 (cfg.idle_seconds(false), cfg.idle_seconds(true)),
                 (unloaded, loaded)
             );
         }
-        assert_eq!(
-            Config::try_parse_from(["ts"]).unwrap().on_demand_mode(),
-            None
-        );
+        assert_eq!(parse_config(["ts"]).unwrap().on_demand_mode(), None);
     }
 
     #[test]
@@ -515,21 +555,21 @@ mod tests {
 
     #[test]
     fn pnc_and_itn_are_tri_state_on_the_command_line() {
-        let cfg = Config::try_parse_from(["ts", "--pnc", "off", "--itn", "on"]).unwrap();
+        let cfg = parse_config(["ts", "--pnc", "off", "--itn", "on"]).unwrap();
         assert_eq!(cfg.pnc, Some(false));
         assert_eq!(cfg.itn, Some(true));
-        let err = Config::try_parse_from(["ts", "--pnc", "maybe"]).unwrap_err();
+        let err = parse_config(["ts", "--pnc", "maybe"]).unwrap_err();
         assert!(err.to_string().contains("expected on or off"), "{err}");
     }
 
-    /// Registry indices are process-local, so --device must stay a flag: an
-    /// env var invites it into the env files the systemd unit reads.
     #[test]
     fn silero_cli_parameters_parse() {
-        let cfg = Config::try_parse_from([
+        let cfg = parse_config([
             "ts",
             "--silero-threshold",
             "0.6",
+            "--silero-min-override-threshold",
+            "0.2",
             "--silero-neg-threshold",
             "auto",
             "--silero-min-speech-ms",
@@ -543,20 +583,34 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(cfg.silero_threshold, 0.6);
+        assert_eq!(cfg.silero_min_override_threshold, 0.2);
         assert_eq!(cfg.silero_neg_threshold, -1.0);
         assert_eq!(cfg.silero_min_speech_ms, 300);
         assert_eq!(cfg.silero_min_silence_ms, 150);
         assert_eq!(cfg.silero_speech_pad_ms, 50);
         assert_eq!(cfg.silero_max_speech_ms, 5000);
 
-        assert!(Config::try_parse_from(["ts", "--silero-threshold", "0"]).is_err());
-        assert!(Config::try_parse_from(["ts", "--silero-min-speech-ms", "-1"]).is_err());
+        assert!(parse_config(["ts", "--silero-threshold", "0"]).is_err());
+        assert!(parse_config(["ts", "--silero-min-override-threshold", "0"]).is_err());
+        assert!(parse_config(["ts", "--silero-min-speech-ms", "-1"]).is_err());
+    }
+
+    #[test]
+    fn vad_overrides_flag_parses_on_off() {
+        let cfg = parse_config(["ts", "--vad-overrides", "off"]).unwrap();
+        assert!(!cfg.vad_overrides);
+        let cfg = parse_config(["ts", "--vad-overrides", "on"]).unwrap();
+        assert!(cfg.vad_overrides);
+        assert!(parse_config(["ts", "--vad-overrides", "maybe"]).is_err());
     }
 
     #[test]
     fn silero_env_parameters_parse() {
+        let _guard = ENV_LOCK.lock().unwrap();
         unsafe {
             std::env::set_var("TRANSCRIBE_SILERO_THRESHOLD", "0.65");
+            std::env::set_var("TRANSCRIBE_SILERO_MIN_OVERRIDE_THRESHOLD", "0.05");
+            std::env::set_var("TRANSCRIBE_VAD_OVERRIDES", "off");
             std::env::set_var("TRANSCRIBE_SILERO_NEG_THRESHOLD", "0.45");
             std::env::set_var("TRANSCRIBE_SILERO_MIN_SPEECH_MS", "275");
             std::env::set_var("TRANSCRIBE_SILERO_MIN_SILENCE_MS", "125");
@@ -566,6 +620,8 @@ mod tests {
         let cfg = Config::try_parse_from(["ts"]).unwrap();
         unsafe {
             std::env::remove_var("TRANSCRIBE_SILERO_THRESHOLD");
+            std::env::remove_var("TRANSCRIBE_SILERO_MIN_OVERRIDE_THRESHOLD");
+            std::env::remove_var("TRANSCRIBE_VAD_OVERRIDES");
             std::env::remove_var("TRANSCRIBE_SILERO_NEG_THRESHOLD");
             std::env::remove_var("TRANSCRIBE_SILERO_MIN_SPEECH_MS");
             std::env::remove_var("TRANSCRIBE_SILERO_MIN_SILENCE_MS");
@@ -573,6 +629,8 @@ mod tests {
             std::env::remove_var("TRANSCRIBE_SILERO_MAX_SPEECH_MS");
         }
         assert_eq!(cfg.silero_threshold, 0.65);
+        assert_eq!(cfg.silero_min_override_threshold, 0.05);
+        assert!(!cfg.vad_overrides);
         assert_eq!(cfg.silero_neg_threshold, 0.45);
         assert_eq!(cfg.silero_min_speech_ms, 275);
         assert_eq!(cfg.silero_min_silence_ms, 125);
@@ -580,8 +638,11 @@ mod tests {
         assert_eq!(cfg.silero_max_speech_ms, 4500);
     }
 
+    /// Registry indices are process-local, so --device must stay a flag: an
+    /// env var invites it into the env files the systemd unit reads.
     #[test]
     fn device_flag_parses_index_and_has_no_env_var() {
+        let _guard = ENV_LOCK.lock().unwrap();
         let cfg = Config::try_parse_from(["ts", "--device", "1"]).unwrap();
         assert_eq!(cfg.device, Some(1));
         unsafe { std::env::set_var("TRANSCRIBE_DEVICE", "3") };
@@ -606,7 +667,7 @@ mod tests {
     #[test]
     fn default_upload_limit_covers_an_hour_of_raw_wav() {
         let hour_mib = 16_000 * 2 * 3600 / (1024 * 1024);
-        let cfg = Config::try_parse_from(["ts"]).unwrap();
+        let cfg = parse_config(["ts"]).unwrap();
         assert!(
             cfg.max_upload_mb > hour_mib,
             "default limit {} MB does not fit an hour of 16 kHz mono WAV ({hour_mib} MB)",
@@ -616,25 +677,24 @@ mod tests {
 
     #[test]
     fn parallel_zero_is_rejected() {
-        let err = Config::try_parse_from(["ts", "--parallel", "0"]).unwrap_err();
+        let err = parse_config(["ts", "--parallel", "0"]).unwrap_err();
         assert!(err.to_string().contains("must be at least 1"), "{err}");
-        assert!(Config::try_parse_from(["ts", "--parallel", "1"]).is_ok());
+        assert!(parse_config(["ts", "--parallel", "1"]).is_ok());
     }
 
     #[test]
     fn chunk_max_sec_must_be_positive() {
         for bad in ["0", "-1.5", "nan"] {
             let arg = format!("--chunk-max-sec={bad}");
-            let err = Config::try_parse_from(["ts", &arg]).unwrap_err();
+            let err = parse_config(["ts", &arg]).unwrap_err();
             assert!(err.to_string().contains("must be greater than 0"), "{err}");
         }
-        assert!(Config::try_parse_from(["ts", "--chunk-max-sec", "0.5"]).is_ok());
+        assert!(parse_config(["ts", "--chunk-max-sec", "0.5"]).is_ok());
     }
 
     #[test]
     fn model_specs_alias_and_stem() {
-        let cfg =
-            Config::try_parse_from(["ts", "-m", "ru=/x/g.gguf", "-m", "/y/whisper.gguf"]).unwrap();
+        let cfg = parse_config(["ts", "-m", "ru=/x/g.gguf", "-m", "/y/whisper.gguf"]).unwrap();
         let specs = cfg.model_specs();
         let aliases: Vec<&str> = specs.iter().map(|s| s.alias.as_str()).collect();
         assert_eq!(aliases, ["ru", "whisper"]);
@@ -648,7 +708,7 @@ mod tests {
         writeln!(file, "k2").unwrap();
         writeln!(file, "  k3  ").unwrap();
         writeln!(file).unwrap();
-        let cfg = Config::try_parse_from([
+        let cfg = parse_config([
             "ts",
             "--api-key",
             "k1",
@@ -663,14 +723,13 @@ mod tests {
 
     #[test]
     fn all_api_keys_without_file() {
-        let cfg =
-            Config::try_parse_from(["ts", "--api-key", "k1", "--allow-inline-api-key"]).unwrap();
+        let cfg = parse_config(["ts", "--api-key", "k1", "--allow-inline-api-key"]).unwrap();
         assert_eq!(cfg.all_api_keys().unwrap(), ["k1"]);
     }
 
     #[test]
     fn inline_api_key_requires_opt_in() {
-        let cfg = Config::try_parse_from(["ts", "--api-key", "secret"]).unwrap();
+        let cfg = parse_config(["ts", "--api-key", "secret"]).unwrap();
         let err = cfg.all_api_keys().expect_err("inline keys must be refused");
         assert!(err.to_string().contains("--api-key-file"), "{err}");
     }
@@ -679,14 +738,13 @@ mod tests {
     fn key_file_needs_no_opt_in() {
         let mut file = tempfile::NamedTempFile::new().unwrap();
         writeln!(file, "from-file").unwrap();
-        let cfg = Config::try_parse_from(["ts", "--api-key-file", file.path().to_str().unwrap()])
-            .unwrap();
+        let cfg = parse_config(["ts", "--api-key-file", file.path().to_str().unwrap()]).unwrap();
         assert_eq!(cfg.all_api_keys().unwrap(), ["from-file"]);
     }
 
     #[test]
     fn debug_never_prints_key_material() {
-        let cfg = Config::try_parse_from([
+        let cfg = parse_config([
             "ts",
             "--api-key",
             "super-secret-key",
