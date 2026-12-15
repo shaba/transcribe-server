@@ -431,7 +431,7 @@ fn resolve_pnc(requested: Option<bool>, supported: bool) -> Pnc {
     }
 }
 
-/// [`resolve_pnc`] for the ITN switch; the two crate enums are distinct types.
+/// Convert resolved VAD parameters into the crate's options struct.
 fn vad_options(parameters: VadParameters) -> VadOptions {
     VadOptions {
         threshold: parameters.threshold,
@@ -443,6 +443,7 @@ fn vad_options(parameters: VadParameters) -> VadOptions {
     }
 }
 
+/// [`resolve_pnc`] for the ITN switch; the two crate enums are distinct types.
 fn resolve_itn(requested: Option<bool>, supported: bool) -> Itn {
     match (requested, supported) {
         (Some(true), true) => Itn::On,

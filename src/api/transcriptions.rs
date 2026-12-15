@@ -210,14 +210,14 @@ fn resolve_vad(raw: &RawParams, state: &AppState) -> Result<(VadMode, VadParamet
     } else {
         VadMode::Energy
     });
-    if has_parameter_overrides && resolved_mode != VadMode::Silero {
-        return Err(ApiError::bad_request(
-            "vad parameter overrides require Silero mode",
-        ));
-    }
     if has_parameter_overrides && !state.engine.has_vad() {
         return Err(ApiError::bad_request(
             "vad parameter overrides require a loaded VAD model",
+        ));
+    }
+    if has_parameter_overrides && resolved_mode != VadMode::Silero {
+        return Err(ApiError::bad_request(
+            "vad parameter overrides require Silero mode",
         ));
     }
     if resolved_mode == VadMode::Silero && !state.engine.has_vad() {

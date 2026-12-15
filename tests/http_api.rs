@@ -939,13 +939,25 @@ async fn invalid_vad_overrides_are_400_before_transcription() {
 async fn vad_parameter_overrides_require_silero_mode_and_a_loaded_model() {
     let base = spawn_fake_app(auth_keys(&[])).await;
     let form = transcription_form(wav_16k_mono(1.0), "a.wav").text("vad[threshold]", "0.6");
-    assert_eq!(post_transcription(&base, form, None).await.status(), 400);
+    let resp = post_transcription(&base, form, None).await;
+    assert_eq!(resp.status(), 400);
+    let json = json_body(resp).await;
+    assert_eq!(
+        json["error"]["message"],
+        "vad parameter overrides require a loaded VAD model"
+    );
 
     let base = spawn_with_vad(std::iter::once(0..16_000).collect()).await;
     let form = transcription_form(wav_16k_mono(1.0), "a.wav")
         .text("vad", "energy")
         .text("vad[threshold]", "0.6");
-    assert_eq!(post_transcription(&base, form, None).await.status(), 400);
+    let resp = post_transcription(&base, form, None).await;
+    assert_eq!(resp.status(), 400);
+    let json = json_body(resp).await;
+    assert_eq!(
+        json["error"]["message"],
+        "vad parameter overrides require Silero mode"
+    );
 }
 
 #[tokio::test]
