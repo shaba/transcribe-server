@@ -94,6 +94,8 @@ async fn run(mut cfg: Config) -> Result<(), String> {
         wipe_secret(key);
     }
     cfg.api_key.clear();
+    cfg.vad_parameters()
+        .map_err(|e| format!("invalid Silero VAD configuration: {e}"))?;
     if keys.is_empty() {
         tracing::warn!("no API keys configured, authentication is disabled");
     }

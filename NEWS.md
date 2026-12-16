@@ -33,6 +33,13 @@ default changed under you. Commits carry the detail, this carries the point.
 
 ### New
 
+- Silero VAD speech detection accepts server-wide CLI/environment defaults
+  and per-request multipart overrides for threshold, negative threshold,
+  minimum speech/silence, padding, and maximum speech duration. Speech padding
+  defaults to 1000 ms because lower padding can remove pauses that affect the
+  transcript. Operators can set a minimum threshold for request overrides and
+  disable all per-request VAD fields with `--vad-overrides off`.
+  Python SDK `extra_body` nested values arrive as `vad[...]` multipart fields.
 - Chunked WebSocket streaming commits an agreed word prefix before the commit
   window fills. When the model reports token timestamps, the prefix is placed
   in the audio, its samples are dropped, and the prefix is sent as a `partial`

@@ -6,6 +6,7 @@ mod common;
 use std::sync::Arc;
 
 use common::{auth_keys, cfg, json_body, spawn_app, spawn_app_with_cfg, spawn_fake_app};
+use transcribe_server::chunk::params::VadParameters;
 use transcribe_server::engine::fake::FakeEngine;
 use transcribe_server::engine::{
     CancelFlag, EngineError, ModelInfo, SttEngine, TranscribeOptions, Transcript,
@@ -806,6 +807,7 @@ impl SttEngine for WithVad {
     fn speech_ranges(
         &self,
         pcm: &[f32],
+        _parameters: VadParameters,
         _cancel: &CancelFlag,
     ) -> Result<Vec<std::ops::Range<usize>>, EngineError> {
         assert!(!pcm.is_empty(), "a VAD session rejects empty audio");
@@ -815,6 +817,217 @@ impl SttEngine for WithVad {
 
 async fn spawn_with_vad(speech: Vec<std::ops::Range<usize>>) -> String {
     spawn_app(Arc::new(WithVad { speech }), auth_keys(&[])).await
+}
+
+struct CapturingVad {
+    captured: Arc<std::sync::Mutex<Option<VadParameters>>>,
+}
+
+impl SttEngine for CapturingVad {
+    fn transcribe(
+        &self,
+        pcm: &[f32],
+        _options: &TranscribeOptions,
+        _cancel: &CancelFlag,
+    ) -> Result<Transcript, EngineError> {
+        Ok(Transcript::text_only(pcm.len().to_string()))
+    }
+
+    fn models(&self) -> Vec<ModelInfo> {
+        vec![common::model("capturing-vad")]
+    }
+
+    fn backend(&self) -> String {
+        "capturing-vad".to_string()
+    }
+
+    fn has_vad(&self) -> bool {
+        true
+    }
+
+    fn speech_ranges(
+        &self,
+        pcm: &[f32],
+        parameters: VadParameters,
+        _cancel: &CancelFlag,
+    ) -> Result<Vec<std::ops::Range<usize>>, EngineError> {
+        *self.captured.lock().unwrap() = Some(parameters);
+        Ok(std::iter::once(0..pcm.len()).collect())
+    }
+}
+
+#[tokio::test]
+async fn vad_overrides_reach_the_engine() {
+    let captured = Arc::new(std::sync::Mutex::new(None));
+    let engine = Arc::new(CapturingVad {
+        captured: Arc::clone(&captured),
+    });
+    let base = spawn_app(engine, auth_keys(&[])).await;
+    let form = transcription_form(wav_16k_mono(1.0), "a.wav")
+        .text("vad[threshold]", "0.6")
+        .text("vad[neg_threshold]", "auto")
+        .text("vad[min_speech_ms]", "300")
+        .text("vad[min_silence_ms]", "150")
+        .text("vad[speech_pad_ms]", "50")
+        .text("vad[max_speech_ms]", "5000");
+
+    let resp = post_transcription(&base, form, None).await;
+    assert_eq!(resp.status(), 200);
+
+    let parameters = captured.lock().unwrap().expect("captured parameters");
+    assert_eq!(parameters.threshold, 0.6);
+    assert_eq!(parameters.neg_threshold, -1.0);
+    assert_eq!(parameters.min_speech_ms, 300);
+    assert_eq!(parameters.min_silence_ms, 150);
+    assert_eq!(parameters.speech_pad_ms, 50);
+    assert_eq!(parameters.max_speech_ms, 5000);
+}
+
+#[tokio::test]
+async fn repeated_vad_fields_use_the_last_value() {
+    let captured = Arc::new(std::sync::Mutex::new(None));
+    let engine = Arc::new(CapturingVad {
+        captured: Arc::clone(&captured),
+    });
+    let base = spawn_app(engine, auth_keys(&[])).await;
+    let form = transcription_form(wav_16k_mono(1.0), "a.wav")
+        .text("vad[threshold]", "0.7")
+        .text("vad[threshold]", "0.6");
+
+    let resp = post_transcription(&base, form, None).await;
+    assert_eq!(resp.status(), 200);
+    assert_eq!(captured.lock().unwrap().unwrap().threshold, 0.6);
+}
+
+#[tokio::test]
+async fn request_threshold_override_respects_the_configured_floor() {
+    let captured = Arc::new(std::sync::Mutex::new(None));
+    let engine = Arc::new(CapturingVad {
+        captured: Arc::clone(&captured),
+    });
+    let mut config = (*cfg(&[])).clone();
+    config.silero_min_override_threshold = 0.25;
+    let base = spawn_app_with_cfg(engine, auth_keys(&[]), Arc::new(config)).await;
+
+    let form = transcription_form(wav_16k_mono(1.0), "a.wav").text("vad[threshold]", "0.2");
+    assert_eq!(post_transcription(&base, form, None).await.status(), 400);
+
+    let form = transcription_form(wav_16k_mono(1.0), "a.wav").text("vad[threshold]", "0.25");
+    assert_eq!(post_transcription(&base, form, None).await.status(), 200);
+    assert_eq!(captured.lock().unwrap().unwrap().threshold, 0.25);
+}
+
+#[tokio::test]
+async fn invalid_vad_overrides_are_400_before_transcription() {
+    let base = spawn_with_vad(std::iter::once(0..16_000).collect()).await;
+
+    for (field, value) in [
+        ("vad[threshold]", "0"),
+        ("vad[threshold]", "0.009"),
+        ("vad[neg_threshold]", "0.8"),
+        ("vad[min_speech_ms]", "-1"),
+        ("vad[min_speech_ms]", "60001"),
+        ("vad[unknown]", "1"),
+    ] {
+        let form = transcription_form(wav_16k_mono(1.0), "a.wav").text(field, value);
+        let resp = post_transcription(&base, form, None).await;
+        assert_eq!(resp.status(), 400, "field={field} value={value}");
+    }
+}
+
+#[tokio::test]
+async fn vad_parameter_overrides_require_silero_mode_and_a_loaded_model() {
+    let base = spawn_fake_app(auth_keys(&[])).await;
+    let form = transcription_form(wav_16k_mono(1.0), "a.wav").text("vad[threshold]", "0.6");
+    let resp = post_transcription(&base, form, None).await;
+    assert_eq!(resp.status(), 400);
+    let json = json_body(resp).await;
+    assert_eq!(
+        json["error"]["message"],
+        "vad parameter overrides require a loaded VAD model"
+    );
+
+    let base = spawn_with_vad(std::iter::once(0..16_000).collect()).await;
+    let form = transcription_form(wav_16k_mono(1.0), "a.wav")
+        .text("vad", "energy")
+        .text("vad[threshold]", "0.6");
+    let resp = post_transcription(&base, form, None).await;
+    assert_eq!(resp.status(), 400);
+    let json = json_body(resp).await;
+    assert_eq!(
+        json["error"]["message"],
+        "vad parameter overrides require Silero mode"
+    );
+}
+
+#[tokio::test]
+async fn malformed_vad_field_names_have_bounded_error_messages() {
+    for (field, value) in [
+        (format!("vad[{}]", "x".repeat(1024)), "1".to_string()),
+        (format!("vad[{}", "x".repeat(1024)), "1".to_string()),
+        ("vad".to_string(), "x".repeat(1024)),
+    ] {
+        let base = spawn_with_vad(std::iter::once(0..16_000).collect()).await;
+        let form = transcription_form(wav_16k_mono(1.0), "a.wav").text(field, value);
+        let resp = post_transcription(&base, form, None).await;
+        assert_eq!(resp.status(), 400);
+        let json = json_body(resp).await;
+        let message = json["error"]["message"].as_str().expect("error message");
+        assert!(message.len() < 160, "message length was {}", message.len());
+        assert!(!message.contains(&"x".repeat(100)), "{message}");
+    }
+}
+
+#[tokio::test]
+async fn vad_overrides_can_be_disabled_by_the_operator() {
+    let captured = Arc::new(std::sync::Mutex::new(None));
+    let engine = Arc::new(CapturingVad {
+        captured: Arc::clone(&captured),
+    });
+    let base = spawn_app_with_cfg(engine, auth_keys(&[]), cfg(&["--vad-overrides", "off"])).await;
+
+    for (field, value) in [
+        ("vad", "energy"),
+        ("vad", "silero"),
+        ("vad[mode]", "energy"),
+        ("vad[threshold]", "0.6"),
+    ] {
+        let form = transcription_form(wav_16k_mono(1.0), "a.wav").text(field, value);
+        let resp = post_transcription(&base, form, None).await;
+        assert_eq!(resp.status(), 400);
+        let json = json_body(resp).await;
+        assert_eq!(
+            json["error"]["message"],
+            "VAD request overrides are disabled"
+        );
+    }
+
+    let form = transcription_form(wav_16k_mono(1.0), "a.wav");
+    assert_eq!(post_transcription(&base, form, None).await.status(), 200);
+    let parameters = captured.lock().unwrap().unwrap();
+    assert_eq!(parameters, VadParameters::default());
+}
+
+#[tokio::test]
+async fn invalid_server_vad_configuration_is_internal_error() {
+    let captured = Arc::new(std::sync::Mutex::new(None));
+    let engine = Arc::new(CapturingVad {
+        captured: Arc::clone(&captured),
+    });
+    let mut config = (*cfg(&[])).clone();
+    config.silero_min_speech_ms = 60_001;
+    let base = spawn_app_with_cfg(engine, auth_keys(&[]), Arc::new(config)).await;
+    let form = transcription_form(wav_16k_mono(1.0), "a.wav").text("vad", "silero");
+    let resp = post_transcription(&base, form, None).await;
+    assert_eq!(resp.status(), 500);
+}
+
+#[tokio::test]
+async fn silero_mode_without_a_model_is_400() {
+    let base = spawn_fake_app(auth_keys(&[])).await;
+    let form = transcription_form(wav_16k_mono(1.0), "a.wav").text("vad", "silero");
+    let resp = post_transcription(&base, form, None).await;
+    assert_eq!(resp.status(), 400);
 }
 
 #[tokio::test]
@@ -891,6 +1104,7 @@ impl SttEngine for SlowVad {
     fn speech_ranges(
         &self,
         _pcm: &[f32],
+        _parameters: VadParameters,
         cancel: &CancelFlag,
     ) -> Result<Vec<std::ops::Range<usize>>, EngineError> {
         for _ in 0..1_000 {
