@@ -36,15 +36,25 @@ fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 pub(super) fn run(mut cfg: Config, mode: WorkerMode) -> Result<(), String> {
     let aliases = match cfg.engine.as_str() {
         "fake" => FakeEngine.models().into_iter().map(|m| m.id).collect(),
-        "transcribe" if cfg.model.is_empty() => {
-            return Err("no model specified: pass -m /path/to/model.gguf".into());
+        "transcribe"
+            if cfg.model.is_empty() && cfg.model_file.is_none() && cfg.model_dir.is_none() =>
+        {
+            return Err(super::NO_MODEL_MSG.into());
         }
         "transcribe" if !cfg!(feature = "engine-transcribe") => {
             return Err(
                 "on-demand transcription requires the engine-transcribe build feature".into(),
             );
         }
-        "transcribe" => cfg.model_specs().into_iter().map(|s| s.alias).collect(),
+        "transcribe" => {
+            let specs = cfg
+                .model_specs()
+                .map_err(|e| format!("invalid model configuration: {e}"))?;
+            if specs.is_empty() {
+                return Err(super::NO_MODEL_MSG.into());
+            }
+            specs.into_iter().map(|s| s.alias).collect()
+        }
         other => return Err(format!("unknown engine: {other}")),
     };
     // Validate the key configuration before binding or forking: a refused

@@ -85,6 +85,11 @@ fn auth_keys(cfg: &Config) -> Result<AuthKeys, String> {
     Ok(AuthKeys::new(keys))
 }
 
+/// One no-model startup error shared by the eager and the on-demand paths.
+#[cfg(any(unix, feature = "engine-transcribe"))]
+const NO_MODEL_MSG: &str = "no model specified: pass -m /path/to/model.gguf, --model-file or \
+                            --model-dir (or --engine fake for testing)";
+
 #[tokio::main]
 async fn run(mut cfg: Config) -> Result<(), String> {
     let keys = auth_keys(&cfg)?;
@@ -136,16 +141,18 @@ fn build_engine(cfg: &Config) -> Result<Arc<dyn SttEngine>, String> {
         "transcribe" => {
             #[cfg(feature = "engine-transcribe")]
             {
-                if cfg.model.is_empty() {
-                    return Err(
-                        "no model specified: pass -m /path/to/model.gguf (or --engine fake \
-                         for testing)"
-                            .to_string(),
-                    );
+                if cfg.model.is_empty() && cfg.model_file.is_none() && cfg.model_dir.is_none() {
+                    return Err(NO_MODEL_MSG.to_string());
+                }
+                let specs = cfg
+                    .model_specs()
+                    .map_err(|e| format!("invalid model configuration: {e}"))?;
+                if specs.is_empty() {
+                    return Err(NO_MODEL_MSG.to_string());
                 }
                 let mut engine =
                     transcribe_server::engine::transcribe_cpp::TranscribeCppEngine::load(
-                        &cfg.model_specs(),
+                        &specs,
                         transcribe_server::engine::transcribe_cpp::LoadOptions {
                             no_gpu: cfg.no_gpu,
                             threads: cfg.threads,

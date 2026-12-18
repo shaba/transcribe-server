@@ -1,5 +1,6 @@
+use std::collections::HashMap;
 use std::io::BufRead;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::chunk::params::VadParameters;
 
@@ -22,9 +23,17 @@ pub struct Config {
     #[arg(long, default_value_t = 8010, env = "TRANSCRIBE_PORT")]
     pub port: u16,
 
-    /// Model to serve: "alias=path" or "path" (repeatable)
+    /// Model to serve: "alias=path" or "path" (repeatable; ';' and newlines split a value)
     #[arg(short = 'm', long, env = "TRANSCRIBE_MODEL")]
     pub model: Vec<String>,
+
+    /// File with models, one "alias=path" or "path" spec per line
+    #[arg(long, env = "TRANSCRIBE_MODEL_FILE")]
+    pub model_file: Option<PathBuf>,
+
+    /// Directory of .gguf model files or symlinks to serve (non-recursive)
+    #[arg(long, env = "TRANSCRIBE_MODEL_DIR")]
+    pub model_dir: Option<PathBuf>,
 
     /// Number of CPU threads for inference
     #[arg(short = 't', long, env = "TRANSCRIBE_THREADS")]
@@ -249,6 +258,8 @@ impl std::fmt::Debug for Config {
             .field("host", &self.host)
             .field("port", &self.port)
             .field("model", &self.model)
+            .field("model_file", &self.model_file)
+            .field("model_dir", &self.model_dir)
             .field("threads", &self.threads)
             .field("parallel", &self.parallel)
             .field("api_key", &Redacted(self.api_key.len()))
@@ -392,26 +403,54 @@ impl Config {
         specific.or(self.idle_timeout).unwrap_or(0)
     }
 
-    /// Parse `--model` values: "alias=path" keeps the alias,
-    /// a bare "path" uses the file stem as the alias.
-    pub fn model_specs(&self) -> Vec<ModelSpec> {
-        self.model
-            .iter()
-            .map(|m| match m.split_once('=') {
-                Some((alias, path)) => ModelSpec {
-                    alias: alias.to_string(),
-                    path: PathBuf::from(path),
-                },
-                None => {
-                    let path = PathBuf::from(m);
-                    let alias = path
-                        .file_stem()
-                        .map(|s| s.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| m.clone());
-                    ModelSpec { alias, path }
+    /// Merge `--model` values, `--model-file` lines and `--model-dir` entries
+    /// in that order and reject duplicate aliases.
+    pub fn model_specs(&self) -> Result<Vec<ModelSpec>, String> {
+        let mut specs = Vec::new();
+        for value in &self.model {
+            for segment in value.split([';', '\n']) {
+                let segment = segment.trim();
+                if !segment.is_empty() {
+                    specs.push(parse_model_spec(segment)?);
                 }
-            })
-            .collect()
+            }
+        }
+        if let Some(path) = &self.model_file {
+            let metadata = std::fs::metadata(path)
+                .map_err(|e| format!("reading metadata for model file {}: {e}", path.display()))?;
+            if !metadata.is_file() {
+                return Err(format!(
+                    "model file {} is not a regular file",
+                    path.display()
+                ));
+            }
+            let file = std::fs::File::open(path)
+                .map_err(|e| format!("opening model file {}: {e}", path.display()))?;
+            for line in std::io::BufReader::new(file).lines() {
+                let line =
+                    line.map_err(|e| format!("reading model file {}: {e}", path.display()))?;
+                let line = line.trim();
+                if !line.is_empty() {
+                    specs.push(parse_model_spec(line)?);
+                }
+            }
+        }
+        if let Some(dir) = &self.model_dir {
+            specs.extend(scan_model_dir(dir)?);
+        }
+        let mut seen: HashMap<&str, &Path> = HashMap::new();
+        for spec in &specs {
+            if let Some(first) = seen.get(spec.alias.as_str()) {
+                return Err(format!(
+                    "duplicate model alias '{}': {} and {}",
+                    spec.alias,
+                    first.display(),
+                    spec.path.display()
+                ));
+            }
+            seen.insert(spec.alias.as_str(), spec.path.as_path());
+        }
+        Ok(specs)
     }
 
     /// All API keys: `--api-key` flags plus lines from `--api-key-file`,
@@ -442,6 +481,80 @@ impl Config {
         }
         Ok(keys)
     }
+}
+
+fn parse_model_spec(spec: &str) -> Result<ModelSpec, String> {
+    let model = match spec.split_once('=') {
+        Some((alias, path)) => ModelSpec {
+            alias: alias.to_string(),
+            path: PathBuf::from(path),
+        },
+        None => {
+            let path = PathBuf::from(spec);
+            let alias = path
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| spec.to_string());
+            ModelSpec { alias, path }
+        }
+    };
+    if model.alias.is_empty() {
+        return Err(format!("empty model alias in '{spec}'"));
+    }
+    if model.path.as_os_str().is_empty() {
+        return Err(format!("empty model path for alias '{}'", model.alias));
+    }
+    Ok(model)
+}
+
+fn has_gguf_extension(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"))
+}
+
+fn scan_model_dir(dir: &Path) -> Result<Vec<ModelSpec>, String> {
+    let entries = std::fs::read_dir(dir)
+        .map_err(|e| format!("reading model directory {}: {e}", dir.display()))?;
+    let mut entries: Vec<_> = entries
+        .collect::<Result<_, _>>()
+        .map_err(|e| format!("reading model directory {}: {e}", dir.display()))?;
+    entries.sort_by_key(|entry| entry.file_name());
+
+    let mut specs = Vec::new();
+    for entry in entries {
+        let path = entry.path();
+        let file_type = entry
+            .file_type()
+            .map_err(|e| format!("reading metadata for {}: {e}", path.display()))?;
+        if file_type.is_dir() {
+            continue;
+        }
+        if file_type.is_symlink() {
+            // Follow the whole chain: a link may carry the .gguf name itself
+            // or point at a .gguf target under an arbitrary alias name.
+            let target = std::fs::canonicalize(&path)
+                .map_err(|e| format!("resolving model symlink {}: {e}", path.display()))?;
+            let metadata = std::fs::metadata(&path)
+                .map_err(|e| format!("reading metadata for {}: {e}", path.display()))?;
+            if !metadata.is_file() || !(has_gguf_extension(&path) || has_gguf_extension(&target)) {
+                continue;
+            }
+        } else if !file_type.is_file() || !has_gguf_extension(&path) {
+            continue;
+        }
+        let alias = path
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| entry.file_name().to_string_lossy().into_owned());
+        specs.push(ModelSpec { alias, path });
+    }
+    if specs.is_empty() {
+        return Err(format!(
+            "model directory {} contains no .gguf models",
+            dir.display()
+        ));
+    }
+    Ok(specs)
 }
 
 #[cfg(test)]
@@ -487,6 +600,8 @@ mod tests {
         assert_eq!(cfg.max_upload_mb, 256);
         assert_eq!(cfg.engine, "transcribe");
         assert!(cfg.model.is_empty());
+        assert!(cfg.model_file.is_none());
+        assert!(cfg.model_dir.is_none());
         assert!(cfg.threads.is_none());
         assert!(cfg.api_key.is_empty());
         assert!(!cfg.allow_inline_api_key);
@@ -695,11 +810,351 @@ mod tests {
     #[test]
     fn model_specs_alias_and_stem() {
         let cfg = parse_config(["ts", "-m", "ru=/x/g.gguf", "-m", "/y/whisper.gguf"]).unwrap();
-        let specs = cfg.model_specs();
+        let specs = cfg.model_specs().unwrap();
         let aliases: Vec<&str> = specs.iter().map(|s| s.alias.as_str()).collect();
         assert_eq!(aliases, ["ru", "whisper"]);
         assert_eq!(specs[0].path, std::path::PathBuf::from("/x/g.gguf"));
         assert_eq!(specs[1].path, std::path::PathBuf::from("/y/whisper.gguf"));
+    }
+
+    #[test]
+    fn model_specs_split_on_semicolons_and_newlines() {
+        for (value, expected) in [
+            ("a=/a.gguf;b=/b.gguf", ["a", "b"].as_slice()),
+            ("a=/a.gguf\nb=/b.gguf", ["a", "b"].as_slice()),
+            (
+                "a=/a.gguf;\nb=/b.gguf\nc=/c.gguf",
+                ["a", "b", "c"].as_slice(),
+            ),
+            ("a=/a.gguf;;b=/b.gguf;", ["a", "b"].as_slice()),
+            (" ;; a=/a.gguf \r\n\t;b=/b.gguf\n ", ["a", "b"].as_slice()),
+            ("a=/a.gguf\r\nb=/b.gguf\r\n", ["a", "b"].as_slice()),
+        ] {
+            let cfg = parse_config(["ts", "-m", value]).unwrap();
+            let specs = cfg.model_specs().unwrap();
+            let aliases: Vec<&str> = specs.iter().map(|s| s.alias.as_str()).collect();
+            assert_eq!(aliases, expected, "{value:?}");
+            assert_eq!(specs[0].path, std::path::PathBuf::from("/a.gguf"));
+        }
+
+        let cfg = parse_config(["ts", "-m", "a=/a.gguf", "-m", "b=/b.gguf;c=/c.gguf"]).unwrap();
+        let specs = cfg.model_specs().unwrap();
+        let aliases: Vec<&str> = specs.iter().map(|s| s.alias.as_str()).collect();
+        assert_eq!(aliases, ["a", "b", "c"]);
+
+        let cfg = parse_config(["ts", "-m", " ;;\n "]).unwrap();
+        assert!(cfg.model_specs().unwrap().is_empty());
+    }
+
+    #[test]
+    fn model_specs_separator_only_values_yield_empty() {
+        for value in [" ; ", "", ";;", " \n\t; \r\n "] {
+            let cfg = parse_config(["ts", "-m", value]).unwrap();
+            assert!(cfg.model_specs().unwrap().is_empty(), "{value:?}");
+        }
+    }
+
+    #[test]
+    fn model_specs_reject_empty_alias_or_path() {
+        for value in ["=/models/x.gguf", "alias=", "=", "a=/x.gguf;b="] {
+            let cfg = parse_config(["ts", "-m", value]).unwrap();
+            let err = cfg.model_specs().unwrap_err();
+            assert!(err.contains("empty model"), "{value:?}: {err}");
+        }
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        writeln!(file, "=/models/x.gguf").unwrap();
+        let cfg = parse_config(["ts", "--model-file", file.path().to_str().unwrap()]).unwrap();
+        let err = cfg.model_specs().unwrap_err();
+        assert!(err.contains("empty model alias"), "{err}");
+
+        // No trimming around '=': interior spaces in a path stay legal.
+        let cfg = parse_config(["ts", "-m", "alias=/models/my model.gguf"]).unwrap();
+        let specs = cfg.model_specs().unwrap();
+        assert_eq!(
+            specs[0].path,
+            std::path::PathBuf::from("/models/my model.gguf")
+        );
+    }
+
+    #[test]
+    fn model_file_parses_lines_without_splitting_semicolons() {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        writeln!(file, "  ru=/models/ru;v2.gguf  ").unwrap();
+        writeln!(file).unwrap();
+        writeln!(file, "   ").unwrap();
+        writeln!(file, "/models/en-whisper.gguf").unwrap();
+        writeln!(file, "/models/with;semicolon.gguf").unwrap();
+        let cfg = parse_config(["ts", "--model-file", file.path().to_str().unwrap()]).unwrap();
+        let specs = cfg.model_specs().unwrap();
+        let aliases: Vec<&str> = specs.iter().map(|s| s.alias.as_str()).collect();
+        assert_eq!(aliases, ["ru", "en-whisper", "with;semicolon"]);
+        assert_eq!(
+            specs[0].path,
+            std::path::PathBuf::from("/models/ru;v2.gguf")
+        );
+        assert_eq!(
+            specs[2].path,
+            std::path::PathBuf::from("/models/with;semicolon.gguf")
+        );
+    }
+
+    #[test]
+    fn model_file_errors_name_the_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing-models.txt");
+        let cfg = parse_config(["ts", "--model-file", missing.to_str().unwrap()]).unwrap();
+        let err = cfg.model_specs().unwrap_err();
+        assert!(err.contains(missing.to_str().unwrap()), "{err}");
+
+        // A directory as the model file fails the regular-file check.
+        let cfg = parse_config(["ts", "--model-file", dir.path().to_str().unwrap()]).unwrap();
+        let err = cfg.model_specs().unwrap_err();
+        assert!(err.contains("not a regular file"), "{err}");
+        assert!(err.contains(dir.path().to_str().unwrap()), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn model_file_unreadable_is_an_error() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+
+        // A FIFO must fail the regular-file check instead of blocking
+        // open(); no permissions involved, so this runs as root too.
+        let fifo = dir.path().join("models.fifo");
+        let c_path = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        let cfg = parse_config(["ts", "--model-file", fifo.to_str().unwrap()]).unwrap();
+        let err = cfg.model_specs().unwrap_err();
+        assert!(err.contains("not a regular file"), "{err}");
+
+        if unsafe { libc::geteuid() } == 0 {
+            eprintln!("skipping unreadable model-file check: running as root");
+            return;
+        }
+        let path = dir.path().join("models.txt");
+        std::fs::write(&path, "ru=/models/ru.gguf\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let cfg = parse_config(["ts", "--model-file", path.to_str().unwrap()]).unwrap();
+        let err = cfg.model_specs().unwrap_err();
+        assert!(err.contains(path.to_str().unwrap()), "{err}");
+    }
+
+    #[test]
+    fn model_dir_filters_case_insensitively_and_sorts() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in [
+            "b.gguf",
+            "a.GGUF",
+            "c.Gguf",
+            "model.v2.gguf",
+            "notes.txt",
+            ".gguf",
+        ] {
+            std::fs::File::create(dir.path().join(name)).unwrap();
+        }
+        let nested = dir.path().join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        std::fs::File::create(nested.join("hidden.gguf")).unwrap();
+        std::fs::create_dir(dir.path().join("directory.gguf")).unwrap();
+
+        let cfg = parse_config(["ts", "--model-dir", dir.path().to_str().unwrap()]).unwrap();
+        let specs = cfg.model_specs().unwrap();
+        let aliases: Vec<&str> = specs.iter().map(|s| s.alias.as_str()).collect();
+        assert_eq!(aliases, ["a", "b", "c", "model.v2"]);
+        for (spec, name) in specs
+            .iter()
+            .zip(["a.GGUF", "b.gguf", "c.Gguf", "model.v2.gguf"])
+        {
+            assert_eq!(spec.path, dir.path().join(name));
+        }
+    }
+
+    #[test]
+    fn model_dir_errors_on_missing_or_empty_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing");
+        let cfg = parse_config(["ts", "--model-dir", missing.to_str().unwrap()]).unwrap();
+        let err = cfg.model_specs().unwrap_err();
+        assert!(err.contains(missing.to_str().unwrap()), "{err}");
+
+        let cfg = parse_config(["ts", "--model-dir", dir.path().to_str().unwrap()]).unwrap();
+        let err = cfg.model_specs().unwrap_err();
+        assert!(err.contains("no .gguf models"), "{err}");
+
+        std::fs::File::create(dir.path().join("notes.txt")).unwrap();
+        let cfg = parse_config(["ts", "--model-dir", dir.path().to_str().unwrap()]).unwrap();
+        let err = cfg.model_specs().unwrap_err();
+        assert!(err.contains("no .gguf models"), "{err}");
+        assert!(err.contains(dir.path().to_str().unwrap()), "{err}");
+
+        let file = dir.path().join("notes.txt");
+        let cfg = parse_config(["ts", "--model-dir", file.to_str().unwrap()]).unwrap();
+        let err = cfg.model_specs().unwrap_err();
+        assert!(err.contains("reading model directory"), "{err}");
+        assert!(err.contains(file.to_str().unwrap()), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn model_dir_follows_symlink_aliases() {
+        use std::os::unix::fs::symlink;
+
+        let targets = tempfile::tempdir().unwrap();
+        std::fs::File::create(targets.path().join("gigaam-v3.gguf")).unwrap();
+        std::fs::File::create(targets.path().join("blob.bin")).unwrap();
+        std::fs::File::create(targets.path().join("notes.txt")).unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        symlink(
+            targets.path().join("gigaam-v3.gguf"),
+            dir.path().join("gigaam"),
+        )
+        .unwrap();
+        symlink(
+            targets.path().join("blob.bin"),
+            dir.path().join("named.gguf"),
+        )
+        .unwrap();
+        symlink(dir.path().join("gigaam"), dir.path().join("chain")).unwrap();
+        symlink(targets.path(), dir.path().join("to-dir")).unwrap();
+        symlink(targets.path().join("notes.txt"), dir.path().join("to-txt")).unwrap();
+
+        let cfg = parse_config(["ts", "--model-dir", dir.path().to_str().unwrap()]).unwrap();
+        let specs = cfg.model_specs().unwrap();
+        let aliases: Vec<&str> = specs.iter().map(|s| s.alias.as_str()).collect();
+        assert_eq!(aliases, ["chain", "gigaam", "named"]);
+        // ModelSpec.path must stay the configured link path, not canonicalize().
+        for spec in &specs {
+            assert_eq!(spec.path.parent(), Some(dir.path()));
+        }
+        assert_eq!(specs[0].path, dir.path().join("chain"));
+        assert_eq!(specs[1].path, dir.path().join("gigaam"));
+        assert_eq!(specs[2].path, dir.path().join("named.gguf"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn model_dir_broken_symlink_is_an_error() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("broken");
+        symlink(dir.path().join("missing.gguf"), &link).unwrap();
+        let cfg = parse_config(["ts", "--model-dir", dir.path().to_str().unwrap()]).unwrap();
+        let err = cfg.model_specs().unwrap_err();
+        assert!(err.contains(link.to_str().unwrap()), "{err}");
+    }
+
+    #[test]
+    fn model_specs_reject_duplicate_aliases() {
+        let cfg = parse_config(["ts", "-m", "ru=/a.gguf", "-m", "ru=/b.gguf"]).unwrap();
+        let err = cfg.model_specs().unwrap_err();
+        assert!(err.contains("ru"), "{err}");
+        assert!(err.contains("/a.gguf"), "{err}");
+        assert!(err.contains("/b.gguf"), "{err}");
+
+        // Aliases are case-sensitive and one path may carry several aliases.
+        let cfg = parse_config([
+            "ts",
+            "-m",
+            "ru=/a.gguf",
+            "-m",
+            "RU=/b.gguf",
+            "-m",
+            "rus=/a.gguf",
+        ])
+        .unwrap();
+        assert_eq!(cfg.model_specs().unwrap().len(), 3);
+
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        writeln!(file, "ru=/a.gguf").unwrap();
+        writeln!(file, "ru=/b.gguf").unwrap();
+        let cfg = parse_config(["ts", "--model-file", file.path().to_str().unwrap()]).unwrap();
+        let err = cfg.model_specs().unwrap_err();
+        assert!(err.contains("ru"), "{err}");
+    }
+
+    #[test]
+    fn model_specs_reject_cross_source_duplicates_and_merge_in_order() {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        writeln!(file, "file=/models/file.gguf").unwrap();
+        writeln!(file, "cli=/models/other.gguf").unwrap();
+        let cfg = parse_config([
+            "ts",
+            "-m",
+            "cli=/models/cli.gguf",
+            "--model-file",
+            file.path().to_str().unwrap(),
+        ])
+        .unwrap();
+        let err = cfg.model_specs().unwrap_err();
+        assert!(err.contains("cli"), "{err}");
+        assert!(err.contains("/models/cli.gguf"), "{err}");
+        assert!(err.contains("/models/other.gguf"), "{err}");
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::File::create(dir.path().join("cli.gguf")).unwrap();
+        let cfg = parse_config([
+            "ts",
+            "-m",
+            "cli=/models/cli.gguf",
+            "--model-dir",
+            dir.path().to_str().unwrap(),
+        ])
+        .unwrap();
+        let err = cfg.model_specs().unwrap_err();
+        assert!(err.contains("cli"), "{err}");
+        assert!(err.contains("/models/cli.gguf"), "{err}");
+        assert!(
+            err.contains(dir.path().join("cli.gguf").to_str().unwrap()),
+            "{err}"
+        );
+
+        std::fs::remove_file(dir.path().join("cli.gguf")).unwrap();
+        std::fs::File::create(dir.path().join("a.gguf")).unwrap();
+        std::fs::File::create(dir.path().join("b.gguf")).unwrap();
+        let mut file2 = tempfile::NamedTempFile::new().unwrap();
+        writeln!(file2, "second=/models/second.gguf").unwrap();
+        let cfg = parse_config([
+            "ts",
+            "-m",
+            "first=/models/first.gguf",
+            "--model-file",
+            file2.path().to_str().unwrap(),
+            "--model-dir",
+            dir.path().to_str().unwrap(),
+        ])
+        .unwrap();
+        let specs = cfg.model_specs().unwrap();
+        let aliases: Vec<&str> = specs.iter().map(|s| s.alias.as_str()).collect();
+        assert_eq!(aliases, ["first", "second", "a", "b"]);
+        assert_eq!(specs[0].alias, "first");
+    }
+
+    #[test]
+    fn model_sources_from_env() {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        writeln!(file, "from_file=/models/file.gguf").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::File::create(dir.path().join("from_dir.gguf")).unwrap();
+
+        let _guard = ENV_LOCK.lock().unwrap();
+        unsafe {
+            std::env::set_var("TRANSCRIBE_MODEL", "first=/a.gguf;\nsecond=/b.gguf");
+            std::env::set_var("TRANSCRIBE_MODEL_FILE", file.path());
+            std::env::set_var("TRANSCRIBE_MODEL_DIR", dir.path());
+        }
+        let cfg = Config::try_parse_from(["ts"]).unwrap();
+        unsafe {
+            std::env::remove_var("TRANSCRIBE_MODEL");
+            std::env::remove_var("TRANSCRIBE_MODEL_FILE");
+            std::env::remove_var("TRANSCRIBE_MODEL_DIR");
+        }
+        let specs = cfg.model_specs().unwrap();
+        let aliases: Vec<&str> = specs.iter().map(|s| s.alias.as_str()).collect();
+        assert_eq!(aliases, ["first", "second", "from_file", "from_dir"]);
     }
 
     #[test]

@@ -224,7 +224,25 @@ Check `curl -fsS http://127.0.0.1:8010/health`, then try the transcription
 example below. The server binds to all interfaces *inside* the container;
 this example publishes it only on host loopback. In Compose, use `build: .`
 for CPU, or `build: {context: ., dockerfile: Dockerfile.cuda}` and
-`gpus: all` for NVIDIA (Compose 2.30+).
+`gpus: all` for NVIDIA (Compose 2.30+). A multiline `TRANSCRIBE_MODEL` or a
+`TRANSCRIBE_MODEL_DIR` mount configures several models without overriding the
+image entrypoint:
+
+```yaml
+services:
+  transcribe:
+    build: .
+    ports:
+      - "127.0.0.1:8010:8010"
+    environment:
+      TRANSCRIBE_MODEL: |
+        ru=/models/gigaam-v3-e2e-rnnt-Q8_0.gguf
+        en=/models/whisper-large-v3.gguf
+      # Or scan a directory of .gguf files and symlinks instead:
+      # TRANSCRIBE_MODEL_DIR: /models
+    volumes:
+      - ./models:/models:ro
+```
 
 ### AMD/other Linux GPU containers
 
@@ -285,6 +303,41 @@ transcribe-server -m ru=/models/gigaam-v3.gguf -m en=/models/whisper-large-v3.gg
 transcribe-server --engine fake
 ```
 
+### Selecting models
+
+Models come from three sources, merged in this order: `-m`/`TRANSCRIBE_MODEL`
+specs, `--model-file`/`TRANSCRIBE_MODEL_FILE` lines, then
+`--model-dir`/`TRANSCRIBE_MODEL_DIR` entries. The first merged model is the
+default when a request omits `model` or names an unknown alias. Every alias
+must be unique (case-sensitively); a duplicate alias is a startup error naming
+the alias and both paths.
+
+`-m` accepts `"alias=path"` or a bare `"path"` (whose file stem becomes the
+alias), repeated on the command line. Each value is also split on `;` and
+newlines, with whitespace trimmed and empty segments dropped, so a single
+`TRANSCRIBE_MODEL` environment variable can list several models. A path
+containing `;` stays expressible in `--model-file`, where one trimmed,
+non-empty line is one spec, never split on `;`. A spec in `-m` or
+`--model-file` still splits at the first `=`: a path containing `=` needs
+the `alias=path` form, and a bare path containing `=` is not expressible in
+either. Lines are trimmed in both sources, and `--model-file` is line-based,
+so a path with leading or trailing whitespace or an embedded newline is not
+expressible anywhere.
+
+`--model-dir` lists a single directory (not subdirectories), sorted
+alphabetically by entry name. Regular files ending in `.gguf` (any ASCII case)
+are picked up under their file stem. Symlinks support the pattern of throwing
+chosen names into a directory that point at model files elsewhere:
+`ln -s /models/gigaam-v3-Q8_0.gguf /srv/models/gigaam` serves that model under
+the alias `gigaam`, whether the link's own name ends in `.gguf` or only its
+resolved target does. Broken symlinks are a startup error; directories,
+symlinks to directories and non-`.gguf` files are ignored. An unreadable
+directory or one with no matching models is also a startup error.
+
+Keep the model directory and model file writable only by the service account:
+symlink targets and file lines are validated at startup but loaded later, so
+a writable directory lets another user swap models under the server.
+
 ### CLI flags
 
 Every flag can also be set through its environment variable (flag wins).
@@ -293,7 +346,9 @@ Every flag can also be set through its environment variable (flag wins).
 | --- | --- | --- | --- |
 | `--host` | `TRANSCRIBE_HOST` | `127.0.0.1` | Address to bind the HTTP server to |
 | `--port` | `TRANSCRIBE_PORT` | `8010` | Port to listen on |
-| `-m`, `--model` | `TRANSCRIBE_MODEL` | (none) | Model to serve: `alias=path` or `path` (repeatable; first is the default model) |
+| `-m`, `--model` | `TRANSCRIBE_MODEL` | (none) | Model to serve: `alias=path` or `path` (repeatable; `;` and newlines split one value into several specs; first is the default model) |
+| `--model-file` | `TRANSCRIBE_MODEL_FILE` | (none) | File with model specs, one per line; lines are trimmed and never split on `;` |
+| `--model-dir` | `TRANSCRIBE_MODEL_DIR` | (none) | Directory scanned non-recursively for `.gguf` files (case-insensitive) or symlinks; alias is the entry's file stem |
 | `-t`, `--threads` | `TRANSCRIBE_THREADS` | library default | Number of CPU threads for inference |
 | `--parallel` | `TRANSCRIBE_PARALLEL` | `1` | Max number of transcriptions processed in parallel |
 | `--api-key` | `TRANSCRIBE_API_KEY` | (none) | API key required in the Authorization header (repeatable; needs `--allow-inline-api-key`) |
