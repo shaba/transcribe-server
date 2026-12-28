@@ -11,7 +11,7 @@ stack or external audio tools — decoding uses system libav and inference
 uses transcribe.cpp/ggml (CPU or optional GPU backends). One binary plus a
 GGUF model file is the whole install.
 
-Status: early development (0.0.8)
+Status: early development (0.0.9)
 
 ## Building
 

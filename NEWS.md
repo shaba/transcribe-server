@@ -7,6 +7,94 @@ Written by hand: what matters in a release is usually the sentence a commit
 list cannot produce -- which library version this one now requires, which
 default changed under you. Commits carry the detail, this carries the point.
 
+## 0.0.9
+
+Built on transcribe.cpp 0.6.0, and requires it. Adds the OpenAI Realtime API,
+Silero VAD speech detection, several models from one setting, and container
+images for AMD GPUs.
+
+### Requires
+
+- `transcribe-cpp` 0.6.0 (libtranscribe 0.6.0), up from 0.5.2. Before 1.0 the
+  Rust crate and the native library must share a base version: the bindings
+  compare the two at the first model load and refuse a mismatch. A 0.0.9 server
+  linked against a 0.5.x system prefix (`TRANSCRIBE_DIR`, mode 3 in the README
+  "Linking modes") therefore fails every model load with a version mismatch.
+  System packages must move to libtranscribe 0.6.0 together with this
+  release; rebuild the prefix from the 0.6.0 tag, or from a later `main` as
+  long as the public header did not change.
+- Library 0.6.0 itself adds Cohere Transcribe 2, GigaAM Multilingual-v2
+  (offline), a diarize streaming API and metadata-only model loads. The server
+  serves the new model families like any other. The diarize API and
+  metadata-only loads are not exposed through its HTTP or WebSocket API.
+- Rust 1.93 or newer, as before.
+- Unchanged system audio dependencies: libavformat / libavcodec / libavutil /
+  libswresample.
+
+### Breaking changes
+
+- None for API clients, with one exception: `-m`/`TRANSCRIBE_MODEL` values are
+  now split on `;` and newlines, so an existing value containing those
+  characters needs `--model-file` instead. Everything else below is opt-in or
+  additive; the library version bump above is the other break, and packagers
+  and builders against a system prefix are the ones who see it.
+
+### New
+
+- `/v1/realtime`: transcription over the OpenAI Realtime API, for clients
+  that record from a microphone. The client sends `input_audio_buffer.append`
+  events with base64 PCM16 (16 kHz mono) and `input_audio_buffer.commit` at
+  the end of each turn; the transcript arrives as a
+  `conversation.item.input_audio_transcription.completed` event.
+  `session.update` sets the transcription language. The server does not detect
+  the end of speech itself and has no model to answer with, so
+  `response.create` is ignored. As many sessions run at once as `--parallel`
+  allows, and at least two; one more is refused with 503. Each session
+  transcribes a turn in `--chunk-max-sec` chunks as the audio arrives, so it
+  holds about one chunk at a time. Server-wide Silero settings apply to
+  committed turns; `session.update` does not accept per-request `vad[...]`
+  overrides.
+- Silero VAD: `--vad-model` (or `TRANSCRIBE_VAD_MODEL`) loads a Silero VAD
+  model, as GGUF or whisper.cpp `.bin`. Batch transcriptions then decode only
+  the regions that contain speech: an upload without speech returns an empty
+  text, and `verbose_json` times still count from the start of the file.
+  Regions are padded, merged at short pauses and capped at two per chunk that
+  the energy chunker would have produced, so one upload costs a bounded number
+  of engine calls. The speech pass stops when the client disconnects.
+  `/v1/audio/stream` keeps the energy chunker.
+- Silero VAD parameters: `--silero-threshold`, `--silero-neg-threshold`,
+  `--silero-min-speech-ms`, `--silero-min-silence-ms`, `--silero-speech-pad-ms`
+  and `--silero-max-speech-ms` set the server-wide values, with
+  `TRANSCRIBE_SILERO_*` as their environment variables. A request overrides
+  them with multipart fields: `vad=silero` or `vad=energy` (equivalently,
+  `vad[mode]`) selects the mode, and `vad[threshold]`, `vad[neg_threshold]`, `vad[min_speech_ms]`,
+  `vad[min_silence_ms]`, `vad[speech_pad_ms]` and `vad[max_speech_ms]` set
+  single parameters. `vad=silero` without a loaded VAD model is a 400, and so
+  is a parameter override in Energy mode or without a loaded model. The OpenAI
+  Python SDK sends these bracket fields when its `extra_body` carries a nested
+  `vad` object. Two operator controls remain: `--vad-overrides off` rejects
+  every `vad` and `vad[...]` field with 400, and
+  `--silero-min-override-threshold` (default `0.01`) is the lowest threshold a
+  request may send. Millisecond values must be from 0 to 60000. The server's
+  default speech padding is 1000 ms rather than the native library's 30 ms:
+  less padding can drop pauses and change the transcript.
+- Several models can be configured from one setting. `-m`/`TRANSCRIBE_MODEL`
+  values now
+  also split on `;` and newlines, so one environment variable can list
+  several models, which Compose users could not do before. `--model-file`
+  reads one spec per line, like `--api-key-file`, and `--model-dir` scans a
+  directory (not its subdirectories) for `.gguf` files and symlinks, taking
+  the alias from the entry's own name. The three sources merge in that
+  order; the first model is the default. A duplicate alias, or an empty
+  alias or path, is a startup error.
+- Container recipes for Vulkan and ROCm GPUs: `Dockerfile.vulkan` and
+  `Dockerfile.rocm` join the CPU and CUDA recipes. The non-root container
+  needs access to the host render node, and the ROCm image also needs
+  `/dev/kfd`. `tools/gpu-smoke.sh` runs an image against a model and a
+  recording and checks the backend that `/health` reports. The recipes were
+  exercised on one Radeon RX 7900 XT; that is not a compatibility claim for
+  other hardware or drivers.
+
 ## 0.0.8
 
 ### Requires
