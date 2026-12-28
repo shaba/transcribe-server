@@ -551,7 +551,7 @@ transcribed, and an upload without speech returns an empty text. Times in
 `verbose_json` still count from the start of the file. `/v1/audio/stream` does
 not use the Silero model and continues to use energy-based chunk splitting.
 Server-wide Silero settings apply to `/v1/realtime` committed turns, but
-Realtime start frames do not currently accept per-request `vad[...]` overrides.
+`session.update` does not currently accept per-request `vad[...]` overrides.
 
 Server-wide Silero parameters default to threshold `0.5`, negative threshold
 `-1` (native automatic), minimum speech `250 ms`, minimum silence `100 ms`,
@@ -728,7 +728,7 @@ that pool is full. Raise the limit only together with the RAM to back it.
 
 Transcription over the OpenAI Realtime API, for clients that record from a
 microphone. Each committed turn uses the loaded server-wide Silero VAD model and
-`--silero-*` / `TRANSCRIBE_SILERO_*` parameters; Realtime start frames do not
+`--silero-*` / `TRANSCRIBE_SILERO_*` parameters; `session.update` does not
 currently accept per-request `vad[...]` overrides. `?model=` picks the model.
 Send `input_audio_buffer.append` events
 with base64 PCM16 (16 kHz mono) and `input_audio_buffer.commit` when the speaker
